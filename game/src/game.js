@@ -1,694 +1,983 @@
-"use strict";
+'use strict';
 /* Rooftop Garden Tactics — sunbeams are your artillery.
-   Turn-based tactics: gardeners vs the pigeon flock. The sunbeam
-   column sweeps the roof one tile per round; stand in it for +3
-   damage and healing, while pigeons pecking from shadow hit softer.
-   Static files, no network. ?seed=<n> shares a run, ?shot=1..4
-   renders deterministic screenshot states, ?test=bot|lose playtests. */
-const W = 10, H = 7;
-const params = new URLSearchParams(location.search);
-const SHOT = params.get("shot");
-const TEST = params.get("test");
-let seed = parseInt(params.get("seed") || "20261214", 10) || 20261214;
-function rng() { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
-const $ = (s) => document.querySelector(s);
-const key = (x, y) => x + "," + y;
-const dist = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
-const inB = (x, y) => x >= 0 && y >= 0 && x < W && y < H;
+   Turn-based tactics on a 10x7 rooftop. A two-column sunbeam sweeps one
+   tile east every round: gardeners inside it hit +3 and heal, pigeons
+   pecking from shadow hit -2, the Mega Tomato only fires from sunlight.
+   Pure DOM + WebAudio, no assets, no network. ?seed=n shares a run,
+   ?shot=1..4 renders screenshot states, ?test=bot|lose playtests. */
 
-/* ---------- audio: tiny WebAudio blips, no assets ---------- */
-let audio = null, muted = false;
-function blip(f, d, type) {
-  if (muted || SHOT || TEST) return;
-  try {
-    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
-    const o = audio.createOscillator(), g = audio.createGain();
-    o.type = type || "sine"; o.frequency.value = f;
-    g.gain.setValueAtTime(0.12, audio.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + (d || 0.12));
-    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + (d || 0.12));
-  } catch (e) { /* audio is decoration */ }
+var W = 10, H = 7;
+var params = new URLSearchParams(location.search);
+var SEED = parseInt(params.get('seed') || '7', 10) || 7;
+var SHOT = parseInt(params.get('shot') || '0', 10) || 0;
+var TEST = params.get('test') || '';
+var FAST = !!TEST || !!SHOT;
+
+/* deterministic rng (mulberry32) so ?seed= replays the same run */
+var rngState = SEED >>> 0;
+function rng() {
+  rngState = (rngState + 0x6D2B79F5) >>> 0;
+  var t = rngState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 }
-const sfx = { move: () => blip(520, .08), hit: () => blip(180, .16, "square"), heal: () => blip(880, .18), sun: () => blip(1175, .2, "triangle"), die: () => blip(90, .3, "sawtooth"), win: () => { blip(659, .15); setTimeout(() => blip(880, .25), 130); } };
+function ri(n) { return Math.floor(rng() * n); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function manhattan(a, b) { return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
+function key(x, y) { return x + ',' + y; }
+function inGrid(x, y) { return x >= 0 && x < W && y >= 0 && y < H; }
 
-/* ---------- unit kinds ---------- */
-const KINDS = {
-  sprayer:  { side: "player", face: "🧑‍🌾", name: "Maya", role: "Sprayer", hp: 20, move: 4, rmin: 1, rmax: 3, dmg: 5, speed: 8, ability: "Pressure Jet: 2 dmg + push 1 tile (range 3)" },
-  scarecrow:{ side: "player", face: "🌾", name: "Scarecrow", role: "Tank · Taunt", hp: 32, move: 3, rmin: 1, rmax: 1, dmg: 5, speed: 5, ability: "Taunt: pigeons within 3 must attack Scarecrow" },
-  catapult: { side: "player", face: "🍅", name: "Tomato Catapult", role: "AoE artillery", hp: 16, move: 3, rmin: 2, rmax: 4, dmg: 4, speed: 6, ability: "Mega Tomato: 7 dmg splash — only from a SUNBEAM tile" },
-  beekeeper:{ side: "player", face: "🐝", name: "Beekeeper", role: "Healer · Summon", hp: 18, move: 4, rmin: 1, rmax: 2, dmg: 3, speed: 7, ability: "Honey Heal: +8 HP to an ally (range 3)" },
-  bee:      { side: "player", face: "🐝", name: "Guard Bee", role: "Summon", hp: 7, move: 5, rmin: 1, rmax: 1, dmg: 4, speed: 10, ability: "Sting!" },
-  pigeon:   { side: "enemy", face: "🕊️", name: "Pigeon", role: "Pecker", hp: 12, move: 4, rmin: 1, rmax: 1, dmg: 4, speed: 7, ability: "Peck" },
-  spitter:  { side: "enemy", face: "🕊️", name: "Seed Spitter", role: "Ranged", hp: 10, move: 3, rmin: 2, rmax: 3, dmg: 3, speed: 6, ability: "Spits seeds" },
-  thief:    { side: "enemy", face: "🕊️", name: "Seed Thief", role: "Steals seeds!", hp: 11, move: 5, rmin: 1, rmax: 1, dmg: 2, speed: 9, ability: "Grabs the seed pile, then flees east" },
-  fat:      { side: "enemy", face: "🦤", name: "Fat Pigeon", role: "Tank", hp: 28, move: 2, rmin: 1, rmax: 1, dmg: 6, speed: 3, ability: "Body slam" },
-  king:     { side: "enemy", face: "👑", name: "KING PIGEON", role: "BOSS", hp: 44, move: 3, rmin: 1, rmax: 2, dmg: 6, speed: 6, ability: "Royal Screech; at half HP summons the flock" },
+/* ---------------- unit types ---------------- */
+var TYPES = {
+  maya:      { side:'garden', name:'Maya the Sprayer', face:'👩‍🌾', hp:24, move:3, range:[1,3], dmg:6, speed:8,
+               ability:'Soak Spray', abilityCd:3,
+               blurb:'Hose hero. Soak Spray drenches every pigeon within 2 tiles.' },
+  scarecrow: { side:'garden', name:'Scarecrow', face:'🎃', hp:34, move:2, range:[1,1], dmg:6, speed:5,
+               ability:'Taunt', abilityCd:3,
+               blurb:'Straw tank. Taunt forces nearby pigeons to peck him instead.' },
+  catapult:  { side:'garden', name:'Tomato Catapult', face:'🍅', hp:20, move:2, range:[2,4], dmg:7, speed:4,
+               ability:'Mega Tomato', abilityCd:3, splash:3,
+               blurb:'Splash damage. Mega Tomato (12 + splash) only fires from a sunbeam tile!' },
+  beekeeper: { side:'garden', name:'Beekeeper', face:'🍯', hp:22, move:3, range:[1,2], dmg:4, speed:7,
+               ability:'Honey Heal', abilityCd:2,
+               blurb:'Heals an ally +9. Press B to summon a guard bee.' },
+  bee:       { side:'garden', name:'Guard Bee', face:'🐝', hp:10, move:4, range:[1,1], dmg:5, speed:9,
+               ability:'Sting Dash', abilityCd:2,
+               blurb:'Summoned guard. Fast, stingy, expendable.' },
+  pecker:    { side:'pigeon', name:'Pecker', face:'🐦', hp:13, move:3, range:[1,1], dmg:5, speed:6,
+               blurb:'Basic rooftop bully.' },
+  spitter:   { side:'pigeon', name:'Seed Spitter', face:'🕊️', hp:11, move:2, range:[2,3], dmg:4, speed:5,
+               blurb:'Spits seeds from range. Useless up close.' },
+  thief:     { side:'pigeon', name:'Seed Thief', face:'🐤', hp:12, move:4, range:[1,1], dmg:3, speed:9,
+               blurb:'Grabs the seed pile and flees east. Stop it!' },
+  tank:      { side:'pigeon', name:'Tank Pigeon', face:'🦆', hp:36, move:2, range:[1,1], dmg:8, speed:3,
+               blurb:'A feathered wrecking ball.' },
+  king:      { side:'pigeon', name:'King Pigeon', face:'🐦', hp:58, move:2, range:[1,1], dmg:9, speed:6, boss:true,
+               blurb:'Boss. At half HP he summons the flock and hits harder.' }
 };
-let uid = 0;
-function makeUnit(kind, x, y) {
-  const k = KINDS[kind];
-  return { id: ++uid, kind, side: k.side, face: k.face, name: k.name, role: k.role,
-    x, y, hp: k.hp, maxhp: k.hp, move: k.move, rmin: k.rmin, rmax: k.rmax,
-    dmg: k.dmg, speed: k.speed, ability: k.ability, alive: true, escaped: false,
-    carrying: false, taunted: 0, phase2: false, summoned: false };
-}
 
-/* ---------- levels: terrain P=pot(cover,blocked) W=puddle(slow)
-   H=beehive(blocked) S=seed pile G=garden bed(blocked) ---------- */
-const LEVELS = [
-  { name: "Level 1 · First Feathers", garden: 20, sunStart: 3,
-    objective: "Defeat every pigeon before they wreck the garden (Garden HP). Stand in the SUNBEAM for +3 damage!",
-    map: ["..........","..P....P..","....WW....",".G..S...P.","....WW....","..P....P..",".........."],
-    players: [["sprayer",1,3],["scarecrow",2,2],["catapult",0,5],["beekeeper",1,1]],
-    enemies: [["pigeon",7,1],["pigeon",8,3],["pigeon",7,5],["thief",9,3]] },
-  { name: "Level 2 · The Seed Heist", garden: 22, sunStart: 1,
-    objective: "Seed Thieves will grab the seed pile and flee east — each theft costs Garden HP. Splash them with tomatoes!",
-    map: ["..P....W..","....P.....",".W....P.H.",".G..S.....","....P..W..","..W....P..",".....P...."],
-    players: [["sprayer",1,3],["scarecrow",2,4],["catapult",0,1],["beekeeper",1,5]],
-    enemies: [["pigeon",7,0],["spitter",9,2],["thief",8,3],["fat",7,5],["pigeon",9,6],["thief",9,4]] },
-  { name: "Level 3 · King Pigeon", garden: 26, sunStart: 5,
-    objective: "THE KING has come for the whole roof. Drop him below half HP and he calls the flock — finish him in the sunbeam!",
-    map: ["....P.....",".W....P...","....WW..H.",".G..S...P.","....WW....","..P....W..",".....P...."],
-    players: [["sprayer",1,2],["scarecrow",2,3],["catapult",0,5],["beekeeper",1,4]],
-    enemies: [["king",8,3],["fat",7,1],["spitter",9,5],["pigeon",7,5],["thief",9,0]] },
+/* terrain chars: . grass/bed, r roof tile, P flowerpot (blocked, cover),
+   ~ puddle (move cost 2), H beehive (blocked, stings), S seed pile */
+var LEVELS = [
+  { name:'Rooftop 1 · First Feathers', gardenHp:30, sunStart:1,
+    rows:[ 'rr..P..rr.',
+           '..~~..P...',
+           '.P....~~.r',
+           '..S..P....',
+           '.P....~~.r',
+           '..~~..P...',
+           'rr..P..rr.' ],
+    gardeners:[['maya',1,1],['scarecrow',1,3],['catapult',0,5],['beekeeper',1,5]],
+    pigeons:[['pecker',8,1],['pecker',9,3],['pecker',8,5],['spitter',9,1],['thief',9,5]] },
+  { name:'Rooftop 2 · The Seed Heist', gardenHp:30, sunStart:3,
+    rows:[ 'r.P..~~.Pr',
+           '..P....P..',
+           '~~..H...~~',
+           '.P.S...P..',
+           '~~......~~',
+           '..P....P..',
+           'r.P..~~.Pr' ],
+    gardeners:[['maya',1,1],['scarecrow',1,3],['catapult',0,5],['beekeeper',1,5]],
+    pigeons:[['pecker',8,0],['pecker',9,2],['pecker',8,6],['spitter',9,0],['spitter',9,6],
+             ['thief',9,3],['tank',8,3]] },
+  { name:'Rooftop 3 · Long Live the King', gardenHp:36, sunStart:0,
+    rows:[ 'rr.P...Prr',
+           '..~~.P....',
+           '.P...~~.P.',
+           '...S.H....',
+           '.P...~~.P.',
+           '..~~.P....',
+           'rr.P...Prr' ],
+    gardeners:[['maya',1,1],['scarecrow',1,3],['catapult',0,5],['beekeeper',1,5]],
+    pigeons:[['king',8,3],['tank',8,1],['pecker',9,0],['pecker',9,6],['spitter',9,3],['thief',9,5]] }
 ];
 
-/* ---------- state ---------- */
-let S = null;
-function newCampaign() {
-  S = { level: 0, score: 0, kills: 0, sunHits: 0, totalRounds: 0, over: false, won: false };
-  loadLevel(0);
+/* ---------------- state ---------------- */
+var S = null;
+var uid = 0;
+function makeUnit(type, x, y) {
+  var t = TYPES[type];
+  return { id:++uid, type:type, side:t.side, name:t.name, face:t.face, boss:!!t.boss,
+           x:x, y:y, hp:t.hp, maxHp:t.hp, move:t.move, range:t.range, dmg:t.dmg,
+           speed:t.speed, splash:t.splash || 0, cd:0, beeCd:0, taunt:0,
+           carrying:false, phase2:false, alive:true, moved:false };
 }
-function loadLevel(i) {
-  const L = LEVELS[i];
-  S.level = i; S.round = 1; S.garden = L.garden; S.gardenMax = L.garden;
-  S.sunStart = L.sunStart; S.terrain = L.map; S.log = [];
+function newGame() {
+  rngState = SEED >>> 0; uid = 0;
+  S = { level:0, round:0, score:0, kills:0, sunKills:0, gardenHp:0, gardenMax:0,
+        units:[], queue:[], current:null, terrain:[], sunX:0, over:false, won:false,
+        mode:'move', cursor:{x:1,y:1}, hover:null, log:[], fx:[], paused:false,
+        muted:false, banner:'', bannerSub:'', forecastPin:null, seedsStolen:0 };
+  startLevel(0, null);
+}
+function startLevel(idx, carryGardeners) {
+  var L = LEVELS[idx];
+  S.level = idx; S.round = 0; S.queue = []; S.current = null; S.mode = 'move';
+  S.gardenHp = L.gardenHp; S.gardenMax = L.gardenHp; S.sunX = L.sunStart;
+  S.terrain = L.rows.map(function (r) { return r.split(''); });
   S.units = [];
-  for (const [k, x, y] of L.players) S.units.push(makeUnit(k, x, y));
-  for (const [k, x, y] of L.enemies) S.units.push(makeUnit(k, x, y));
-  S.phase = "play"; S.paused = false; S.mode = "attack"; S.hover = null;
-  S.cursor = { x: 1, y: 3 }; S.floats = []; S.beeUsed = false;
-  log("☀️ " + L.name + " — the sunbeam sweeps east each round.");
-  startRound();
+  L.gardeners.forEach(function (g, i) {
+    var u = makeUnit(g[0], g[1], g[2]);
+    if (carryGardeners && carryGardeners[i]) {
+      /* survivors keep half their wounds patched between rooftops */
+      u.hp = clamp(Math.ceil(carryGardeners[i].hp + u.maxHp * 0.5), 1, u.maxHp);
+    }
+    S.units.push(u);
+  });
+  L.pigeons.forEach(function (p) {
+    var x = p[1], y = p[2];
+    if (!SHOT) { /* seed jitters spawn rows so ?seed= changes the fight */
+      var dy = ri(3) - 1, ny = clamp(y + dy, 0, H - 1);
+      if (!unitAt(x, ny) && !blocked(x, ny)) y = ny;
+    }
+    S.units.push(makeUnit(p[0], x, y));
+  });
+  log('☀️ ' + L.name + ' — sunbeam on columns ' + (S.sunX + 1) + '–' + (S.sunX + 2) + ', sweeping east each round.');
+  beginRound();
 }
-function sunCols(round) { const a = (S.sunStart + (round || S.round) - 1) % W; return [a, (a + 1) % W]; }
-const inSun = (u) => sunCols().includes(u.x);
-const terrAt = (x, y) => S.terrain[y][x];
-const blocked = (x, y) => "PHG".includes(terrAt(x, y));
-const unitAt = (x, y) => S.units.find(u => u.alive && !u.escaped && u.x === x && u.y === y);
-const active = () => S.units.find(u => u.id === S.activeId);
-function log(m) { S.log.unshift(m); S.log = S.log.slice(0, 6); }
+function terrainAt(x, y) { return inGrid(x, y) ? S.terrain[y][x] : 'P'; }
+function blocked(x, y) { var t = terrainAt(x, y); return t === 'P' || t === 'H'; }
+function unitAt(x, y) {
+  for (var i = 0; i < S.units.length; i++) {
+    var u = S.units[i];
+    if (u.alive && u.x === x && u.y === y) return u;
+  }
+  return null;
+}
+function alive(side) { return S.units.filter(function (u) { return u.alive && u.side === side; }); }
+function inSun(x) { return x === S.sunX || x === S.sunX + 1; }
+function seedPile() {
+  for (var y = 0; y < H; y++) for (var x = 0; x < W; x++)
+    if (S.terrain[y][x] === 'S') return { x:x, y:y };
+  return null;
+}
+function log(msg) { S.log.push(msg); if (S.log.length > 30) S.log.shift(); }
+function addFx(x, y, text, cls) { S.fx.push({ x:x, y:y, text:text, cls:cls || 'dmg', id:Date.now() + Math.random() }); }
 
-/* ---------- movement: BFS with terrain costs ---------- */
+/* ---------------- movement (BFS, puddles cost 2) ---------------- */
 function reachable(u) {
-  const cost = { [key(u.x, u.y)]: 0 }, prev = {}, q = [[u.x, u.y]];
+  var dist = {}, prev = {}, q = [{ x:u.x, y:u.y, c:0 }];
+  dist[key(u.x, u.y)] = 0;
   while (q.length) {
-    const [x, y] = q.shift(), c = cost[key(x, y)];
-    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
-      const nx = x + dx, ny = y + dy;
-      if (!inB(nx, ny) || blocked(nx, ny)) continue;
-      const occ = unitAt(nx, ny);
-      if (occ && occ.id !== u.id) continue;
-      const nc = c + (terrAt(nx, ny) === "W" ? 2 : 1);
+    q.sort(function (a, b) { return a.c - b.c; });
+    var cur = q.shift();
+    if (cur.c > dist[key(cur.x, cur.y)]) continue;
+    var dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+    for (var i = 0; i < 4; i++) {
+      var nx = cur.x + dirs[i][0], ny = cur.y + dirs[i][1];
+      if (!inGrid(nx, ny) || blocked(nx, ny)) continue;
+      var occ = unitAt(nx, ny);
+      if (occ && occ !== u) continue;
+      var step = terrainAt(nx, ny) === '~' ? 2 : 1;
+      var nc = cur.c + step;
       if (nc > u.move) continue;
-      if (cost[key(nx, ny)] === undefined || nc < cost[key(nx, ny)]) {
-        cost[key(nx, ny)] = nc; prev[key(nx, ny)] = key(x, y); q.push([nx, ny]);
+      if (dist[key(nx, ny)] === undefined || nc < dist[key(nx, ny)]) {
+        dist[key(nx, ny)] = nc; prev[key(nx, ny)] = key(cur.x, cur.y);
+        q.push({ x:nx, y:ny, c:nc });
       }
     }
   }
-  return { cost, prev };
+  return { dist:dist, prev:prev };
 }
-function pathTo(u, tx, ty) { // full-board BFS ignoring move cap, for AI
-  const prev = { [key(u.x, u.y)]: null }, q = [[u.x, u.y]];
+/* cheapest route toward a goal tile, ignoring the move cap (for AI) */
+function pathToward(u, gx, gy) {
+  var dist = {}, prev = {}, q = [{ x:u.x, y:u.y, c:0 }];
+  dist[key(u.x, u.y)] = 0;
   while (q.length) {
-    const [x, y] = q.shift();
-    if (x === tx && y === ty) break;
-    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
-      const nx = x + dx, ny = y + dy;
-      if (!inB(nx, ny) || prev[key(nx, ny)] !== undefined) continue;
-      if (blocked(nx, ny) && !(nx === tx && ny === ty)) continue;
-      const occ = unitAt(nx, ny);
-      if (occ && occ.id !== u.id && !(nx === tx && ny === ty)) continue;
-      prev[key(nx, ny)] = key(x, y); q.push([nx, ny]);
+    q.sort(function (a, b) { return a.c - b.c; });
+    var cur = q.shift();
+    if (cur.c > dist[key(cur.x, cur.y)]) continue;
+    if (cur.x === gx && cur.y === gy) break;
+    var dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+    for (var i = 0; i < 4; i++) {
+      var nx = cur.x + dirs[i][0], ny = cur.y + dirs[i][1];
+      if (!inGrid(nx, ny) || blocked(nx, ny)) continue;
+      var occ = unitAt(nx, ny);
+      if (occ && occ !== u && !(nx === gx && ny === gy)) continue;
+      var nc = cur.c + (terrainAt(nx, ny) === '~' ? 2 : 1);
+      if (dist[key(nx, ny)] === undefined || nc < dist[key(nx, ny)]) {
+        dist[key(nx, ny)] = nc; prev[key(nx, ny)] = key(cur.x, cur.y);
+        q.push({ x:nx, y:ny, c:nc });
+      }
     }
   }
-  if (prev[key(tx, ty)] === undefined) return null;
-  const path = []; let cur = key(tx, ty);
-  while (cur) { const [x, y] = cur.split(",").map(Number); path.unshift({ x, y }); cur = prev[cur]; }
+  if (dist[key(gx, gy)] === undefined) return null;
+  var path = [], k = key(gx, gy);
+  while (k && k !== key(u.x, u.y)) {
+    var p = k.split(','); path.unshift({ x:+p[0], y:+p[1] }); k = prev[k];
+  }
   return path;
 }
 function moveAlong(u, path) {
-  let budget = u.move;
-  for (let i = 1; i < path.length; i++) {
-    const step = path[i], c = terrAt(step.x, step.y) === "W" ? 2 : 1;
-    if (c > budget || unitAt(step.x, step.y)) break;
-    budget -= c; u.x = step.x; u.y = step.y;
-    if (u.side === "enemy") checkSeed(u);
-    if (u.carrying && u.x === W - 1) { escapeThief(u); break; }
+  /* walk the path spending move points; puddles slow you down */
+  var budget = u.move, last = null;
+  for (var i = 0; i < path.length; i++) {
+    var t = path[i];
+    if (unitAt(t.x, t.y)) break;
+    var cost = terrainAt(t.x, t.y) === '~' ? 2 : 1;
+    if (cost > budget) break;
+    budget -= cost; u.x = t.x; u.y = t.y; last = t;
   }
-}
-function seedTile() {
-  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (terrAt(x, y) === "S") return { x, y };
-  return null;
-}
-function checkSeed(u) {
-  const s = seedTile();
-  if (u.kind === "thief" && !u.carrying && s && u.x === s.x && u.y === s.y) {
-    u.carrying = true; S.garden -= 4;
-    log("💰 Seed Thief grabbed the seeds! Garden −4 HP — stop it fleeing east!");
-    addFloat(u, "💰 −4🌱", "sunf"); sfx.hit();
-  }
-}
-function escapeThief(u) {
-  u.escaped = true; u.alive = false; S.garden -= 4;
-  log("🕊️ The thief escaped with your seeds! Garden −4 HP.");
+  return last;
 }
 
-/* ---------- combat math (shared by forecast + resolution) ---------- */
-function coverBonus(def) { // adjacent flowerpot = cover
-  for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]])
-    if (inB(def.x + dx, def.y + dy) && terrAt(def.x + dx, def.y + dy) === "P") return 2;
-  return 0;
+/* ---------------- damage math + forecast ---------------- */
+function hasCover(u) {
+  var dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+  for (var i = 0; i < 4; i++)
+    if (terrainAt(u.x + dirs[i][0], u.y + dirs[i][1]) === 'P') return true;
+  return false;
 }
-function forecast(att, def, baseOverride) {
-  let dmg = baseOverride !== undefined ? baseOverride : att.dmg;
-  const notes = [];
-  if (att.side === "player" && inSun(att)) { dmg += 3; notes.push("☀️ sunbeam +3"); }
-  if (att.side === "enemy" && !inSun(att)) { dmg -= 2; notes.push("🌥️ shadow pigeon −2"); }
-  if (att.side === "enemy" && inSun(att)) { dmg += 1; notes.push("☀️ sun-warmed +1"); }
-  const cov = coverBonus(def);
-  if (cov) { dmg -= cov; notes.push("🪴 pot cover −2"); }
+function forecast(atk, def, mode) {
+  var base = mode === 'mega' ? 12 : atk.dmg;
+  var lines = ['Base ' + base];
+  var dmg = base;
+  if (atk.side === 'garden' && inSun(atk.x)) { dmg += 3; lines.push('☀️ sunbeam +3'); }
+  if (atk.side === 'pigeon' && !inSun(atk.x)) { dmg -= 2; lines.push('🌑 shadow −2'); }
+  if (atk.side === 'pigeon' && inSun(atk.x)) lines.push('☀️ pigeon in sun: no penalty');
+  if (hasCover(def)) { dmg -= 2; lines.push('🪴 flowerpot cover −2'); }
   dmg = Math.max(1, dmg);
-  return { dmg, notes, lethal: dmg >= def.hp, crit: dmg + 2 };
+  var splash = 0;
+  if (mode === 'mega') splash = 6; else if (atk.splash) splash = atk.splash;
+  return { dmg:dmg, lines:lines, lethal:dmg >= def.hp, splash:splash };
 }
-function addFloat(u, text, cls) { S.floats.push({ x: u.x, y: u.y, text, cls: cls || "", t: Date.now() }); }
-function dealDamage(att, def, baseOverride, label) {
-  const f = forecast(att, def, baseOverride);
-  let dmg = f.dmg;
-  const crit = rng() < 0.1;
-  if (crit) dmg += 2;
-  def.hp -= dmg;
-  if (att.side === "player" && inSun(att)) { S.sunHits++; S.score += 5; }
-  addFloat(def, (crit ? "CRIT " : "") + "−" + dmg, att.side === "player" && inSun(att) ? "sunf" : "");
-  log((label || att.name) + " hits " + def.name + " for " + dmg + (f.notes.length ? " (" + f.notes.join(", ") + ")" : "") + (crit ? " CRIT!" : ""));
-  sfx.hit();
-  if (def.hp <= 0) killUnit(att, def);
-  else if (def.kind === "king" && !def.phase2 && def.hp <= def.maxhp / 2) kingPhase2(def);
-  return dmg;
+function canAttack(u, target) {
+  if (!target || !target.alive || target.side === u.side) return false;
+  var d = manhattan(u, target);
+  return d >= u.range[0] && d <= u.range[1];
 }
-function killUnit(att, def) {
-  def.hp = 0; def.alive = false; sfx.die();
-  addFloat(def, "💨 KO!", "heal");
-  if (def.side === "enemy") {
-    S.kills++; const pts = def.kind === "king" ? 300 : def.kind === "fat" ? 60 : 40;
-    S.score += pts;
-    log("💨 " + def.name + " defeated! +" + pts + " pts" + (def.carrying ? " — seeds recovered! 🌱" : ""));
-    if (def.carrying) { S.garden = Math.min(S.gardenMax, S.garden + 4); }
-  } else log("😵 " + def.name + " is down! The pigeons cheer (coo).");
+function attackTargets(u) {
+  return S.units.filter(function (t) { return canAttack(u, t); });
+}
+
+/* ---------------- combat ---------------- */
+function hurt(target, dmg, attacker, label) {
+  if (!target.alive) return;
+  target.hp -= dmg;
+  addFx(target.x, target.y, '-' + dmg, dmg >= 10 ? 'big' : 'dmg');
+  if (target.hp <= 0) {
+    target.hp = 0; target.alive = false;
+    if (target.side === 'pigeon') {
+      S.kills++;
+      var bonus = attacker && attacker.side === 'garden' && inSun(attacker.x) ? 50 : 0;
+      if (bonus) S.sunKills++;
+      S.score += 100 + bonus + (target.boss ? 500 : 0);
+      log('💥 ' + target.name + ' is beaten!' + (bonus ? ' ☀️ Sunbeam kill +50.' : ''));
+      if (target.carrying) { log('🌰 The stolen seeds spill back into the garden!'); S.score += 75; }
+    } else {
+      S.gardenHp = Math.max(0, S.gardenHp - 6);
+      log('🥀 ' + target.name + ' is down! Garden HP −6.');
+    }
+  } else if (target.boss && !target.phase2 && target.hp <= target.maxHp / 2) {
+    kingPhase2(target);
+  }
+  if (label) log(label);
 }
 function kingPhase2(king) {
   king.phase2 = true; king.dmg += 2;
-  log("👑 KING PIGEON is furious — PHASE 2! He summons the flock! (+2 dmg)");
-  sfx.die();
-  let spawned = 0;
-  for (const [x, y] of [[9,1],[9,5],[8,0],[8,6]]) {
-    if (spawned >= 2) break;
-    if (!blocked(x, y) && !unitAt(x, y)) { const p = makeUnit("pigeon", x, y); S.units.push(p); S.queue.push(p.id); spawned++; }
-  }
+  S.banner = '👑 KING PIGEON ENRAGED!'; S.bannerSub = 'Phase 2: the flock answers his call (+2 damage)';
+  log('👑 King Pigeon shrieks — two peckers swoop in! His pecks now hit harder.');
+  blip(160, 0.25, 'sawtooth');
+  [[9,1],[9,5],[8,0],[8,6],[9,3]].forEach(function (spot) {
+    if (alive('pigeon').length >= 8) return;
+    if (!unitAt(spot[0], spot[1]) && !blocked(spot[0], spot[1])) {
+      var p = makeUnit('pecker', spot[0], spot[1]);
+      S.units.push(p); S.queue.push(p);
+    }
+  });
+  S.queue.sort(function (a, b) { return b.speed - a.speed; });
 }
-function splash(att, cx, cy, base) {
-  const hit = [];
-  for (const u of S.units) {
-    if (!u.alive || u.escaped || u.side !== "enemy") continue;
-    if (Math.abs(u.x - cx) + Math.abs(u.y - cy) <= 1) hit.push(u);
+function doAttack(atk, def, mode) {
+  var f = forecast(atk, def, mode);
+  var what = mode === 'mega' ? '☄️ MEGA TOMATO' : atk.face + ' ' + atk.name;
+  log(what + ' hits ' + def.name + ' for ' + f.dmg + ' (' + f.lines.join(', ') + ').');
+  blip(mode === 'mega' ? 90 : 320, mode === 'mega' ? 0.3 : 0.12, mode === 'mega' ? 'sawtooth' : 'square');
+  hurt(def, f.dmg, atk);
+  if (f.splash > 0) {
+    addFx(def.x, def.y, '🍅💦', 'info');
+    S.units.slice().forEach(function (t) {
+      if (t.alive && t.side !== atk.side && t !== def && manhattan(t, def) <= 1) {
+        log('🍅 Splash catches ' + t.name + ' for ' + f.splash + '.');
+        hurt(t, f.splash, atk);
+      }
+    });
   }
-  for (const u of hit) if (u.alive) dealDamage(att, u, u.x === cx && u.y === cy ? base : Math.ceil(base / 2), "🍅 Tomato splash");
-  return hit.length;
+  checkEnd();
+}
+function healUnit(u, amount, why) {
+  if (!u.alive || u.hp >= u.maxHp) return 0;
+  var got = Math.min(amount, u.maxHp - u.hp);
+  u.hp += got; addFx(u.x, u.y, '+' + got + '💚', 'heal');
+  if (why) log(why);
+  return got;
 }
 
-/* ---------- turn engine ---------- */
-function startRound() {
-  S.queue = S.units.filter(u => u.alive && !u.escaped)
-    .sort((a, b) => b.speed - a.speed || a.id - b.id).map(u => u.id);
-  S.doneIds = new Set();
-  log("— Round " + S.round + " · ☀️ sunbeam on columns " + sunCols().map(c => c + 1).join("–") + " —");
-  nextTurn();
-}
-function nextTurn() {
-  if (checkEnd()) return;
-  while (S.queue.length) {
-    const id = S.queue.shift();
-    const u = S.units.find(x => x.id === id);
-    if (!u || !u.alive || u.escaped) continue;
-    S.activeId = id; S.hasMoved = false; S.hasActed = false; S.mode = "attack"; S.hover = null;
-    if (u.side === "player" && inSun(u) && u.hp < u.maxhp) {
-      u.hp = Math.min(u.maxhp, u.hp + 2); addFloat(u, "☀️ +2", "heal");
-      log("☀️ " + u.name + " soaks up the sunbeam: +2 HP."); sfx.sun();
-    }
-    if (u.taunted > 0) u.taunted--;
-    render();
-    if (u.side === "enemy") {
-      if (TEST || SHOT) { enemyAct(u); finishTurn(u); }
-      else setTimeout(() => { if (!S.paused && S.phase === "play") { enemyAct(u); finishTurn(u); } }, 750);
-    }
-    return;
-  }
-  S.round++; S.totalRounds++;
-  startRound();
-}
-function finishTurn(u) {
-  S.doneIds.add(u.id);
-  render();
-  if (!checkEnd()) nextTurn();
-}
-function checkEnd() {
-  if (S.phase !== "play") return true;
-  const players = S.units.filter(u => u.side === "player" && u.alive);
-  const enemies = S.units.filter(u => u.side === "enemy" && u.alive && !u.escaped);
-  if (S.garden <= 0 || players.length === 0) {
-    S.phase = "lost"; S.over = true; S.won = false;
-    log(S.garden <= 0 ? "🥀 The garden is wrecked…" : "😵 Every gardener is down…");
-    render(); return true;
-  }
-  if (enemies.length === 0) {
-    const bonus = S.garden * 10 + Math.max(0, 120 - S.round * 10);
-    S.score += bonus;
-    log("🎉 Roof cleared! Garden bonus +" + bonus + " pts.");
-    sfx.win();
-    if (S.level >= LEVELS.length - 1) { S.phase = "won"; S.over = true; S.won = true; }
-    else S.phase = "levelwon";
-    render(); return true;
-  }
-  return false;
-}
-
-/* ---------- player actions ---------- */
-function playerMove(u, x, y) {
-  if (S.hasMoved || S.hasActed) return false;
-  const { cost } = reachable(u);
-  if (cost[key(x, y)] === undefined || (x === u.x && y === u.y)) return false;
-  u.x = x; u.y = y; S.hasMoved = true; sfx.move();
-  log("🚶 " + u.name + " moves" + (inSun(u) ? " into the ☀️ SUNBEAM (+3 dmg!)" : "") + ".");
-  render(); return true;
-}
-function canAttack(u, def) {
-  const d = dist(u, def);
-  return def.alive && !def.escaped && def.side !== u.side && d >= u.rmin && d <= u.rmax;
-}
-function playerAttack(u, def) {
-  if (S.hasActed || !canAttack(u, def)) return false;
-  S.hasActed = true;
-  if (u.kind === "catapult") { log("🍅 Tomato away!"); splash(u, def.x, def.y, u.dmg); }
-  else dealDamage(u, def);
-  render();
-  if (!checkEnd()) { if (TEST || SHOT) finishTurn(u); else setTimeout(() => finishTurn(u), 450); }
+/* ---------------- abilities ---------------- */
+function abilityReady(u) {
+  if (!u || u.side !== 'garden' || u.cd > 0) return false;
+  if (u.type === 'catapult' && !inSun(u.x)) return false; /* Mega Tomato needs sunlight */
   return true;
 }
-function playerAbility(u, target) {
-  if (S.hasActed) return false;
-  if (u.kind === "scarecrow") {
-    S.hasActed = true; let n = 0;
-    for (const e of S.units) if (e.side === "enemy" && e.alive && dist(u, e) <= 3) { e.taunted = 2; n++; }
-    log("🌾 Scarecrow TAUNTS! " + n + " pigeon(s) must attack the straw man.");
-    addFloat(u, "🌾 TAUNT!", "sunf"); sfx.sun();
-  } else if (u.kind === "sprayer" && target && canAttack(u, target)) {
-    S.hasActed = true;
-    dealDamage(u, target, 2, "💦 Pressure Jet");
-    if (target.alive) {
-      const dx = Math.sign(target.x - u.x), dy = Math.sign(target.y - u.y);
-      const nx = target.x + dx, ny = target.y + dy;
-      if (inB(nx, ny) && !blocked(nx, ny) && !unitAt(nx, ny)) { target.x = nx; target.y = ny; log("💦 " + target.name + " is pushed back!"); }
-    }
-  } else if (u.kind === "catapult" && target && canAttack(u, target)) {
-    if (!inSun(u)) { log("🍅 Mega Tomato needs a ☀️ SUNBEAM tile — move into the light first!"); render(); return false; }
-    S.hasActed = true; log("☀️🍅 SUN-RIPENED MEGA TOMATO!");
-    splash(u, target.x, target.y, 7);
-  } else if (u.kind === "beekeeper" && target && target.side === "player" && target.alive && dist(u, target) <= 3) {
-    S.hasActed = true;
-    const amt = Math.min(8 + (inSun(u) ? 3 : 0), target.maxhp - target.hp);
-    target.hp += amt; addFloat(target, "🍯 +" + amt, "heal"); sfx.heal();
-    log("🍯 Beekeeper heals " + target.name + " for " + amt + " HP.");
-  } else return false;
-  S.mode = "attack"; render();
-  if (!checkEnd()) { if (TEST || SHOT) finishTurn(u); else setTimeout(() => finishTurn(u), 450); }
+function useAbility(u, target) {
+  var t = TYPES[u.type];
+  if (u.type === 'maya') {
+    var hit = 0;
+    S.units.slice().forEach(function (e) {
+      if (e.alive && e.side === 'pigeon' && manhattan(u, e) <= 2) {
+        var d = 4 + (inSun(u.x) ? 3 : 0);
+        log('💦 Soak Spray drenches ' + e.name + ' for ' + d + '.');
+        hurt(e, d, u); hit++;
+      }
+    });
+    if (!hit) log('💦 Maya sprays the empty air. No pigeons within 2 tiles.');
+    blip(520, 0.18, 'sine');
+  } else if (u.type === 'scarecrow') {
+    var n = 0;
+    S.units.forEach(function (e) {
+      if (e.alive && e.side === 'pigeon' && manhattan(u, e) <= 3) { e.taunt = 2; n++; }
+    });
+    addFx(u.x, u.y, '🎃‼️', 'info');
+    log('🎃 Scarecrow rattles his straw — ' + n + ' pigeon(s) taunted for 2 rounds!');
+    blip(200, 0.2, 'triangle');
+  } else if (u.type === 'catapult') {
+    if (!target) return false;
+    doAttack(u, target, 'mega');
+  } else if (u.type === 'beekeeper') {
+    if (!target || target.side !== 'garden') return false;
+    healUnit(target, 9, '🍯 Honey Heal: ' + target.name + ' +9 HP.');
+    blip(660, 0.2, 'sine');
+  } else if (u.type === 'bee') {
+    if (!target) return false;
+    var bd = 7 + (inSun(u.x) ? 3 : 0);
+    log('🐝 Sting Dash! ' + target.name + ' takes ' + bd + '.');
+    hurt(target, bd, u); blip(880, 0.12, 'square');
+  }
+  u.cd = t.abilityCd;
+  checkEnd();
   return true;
 }
 function summonBee(u) {
-  if (S.hasActed || S.beeUsed || u.kind !== "beekeeper") return false;
-  for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
-    const x = u.x + dx, y = u.y + dy;
-    if (inB(x, y) && !blocked(x, y) && !unitAt(x, y)) {
-      const bee = makeUnit("bee", x, y); S.units.push(bee); S.queue.unshift(bee.id);
-      S.beeUsed = true; S.hasActed = true;
-      log("🐝 A Guard Bee joins the fight — it acts next!");
-      addFloat(bee, "🐝 BZZT!", "heal"); sfx.heal();
-      render();
-      if (!checkEnd()) { if (TEST || SHOT) finishTurn(u); else setTimeout(() => finishTurn(u), 450); }
+  if (u.type !== 'beekeeper' || u.beeCd > 0) return false;
+  if (alive('garden').filter(function (g) { return g.type === 'bee'; }).length >= 2) {
+    log('🐝 Two guard bees already patrol. That is plenty.'); return false;
+  }
+  var dirs = [[1,0],[0,1],[0,-1],[-1,0],[1,1],[1,-1],[-1,1],[-1,-1]];
+  for (var i = 0; i < dirs.length; i++) {
+    var x = u.x + dirs[i][0], y = u.y + dirs[i][1];
+    if (inGrid(x, y) && !blocked(x, y) && !unitAt(x, y)) {
+      var bee = makeUnit('bee', x, y);
+      S.units.push(bee);
+      log('🐝 A guard bee joins the garden patrol!');
+      addFx(x, y, '🐝!', 'info'); blip(990, 0.15, 'sine');
+      u.beeCd = 3;
       return true;
     }
   }
-  log("🐝 No free tile beside the Beekeeper for a bee.");
-  render(); return false;
-}
-function playerWait(u) {
-  log("⏳ " + u.name + " waits" + (inSun(u) ? " in the sunbeam ☀️" : "") + ".");
-  finishTurn(u);
+  log('🐝 No free tile beside the Beekeeper for a bee.');
+  return false;
 }
 
-/* ---------- enemy AI ---------- */
-function enemyTarget(u) {
-  const players = S.units.filter(p => p.side === "player" && p.alive);
-  if (!players.length) return null;
-  if (u.taunted > 0) {
-    const sc = players.find(p => p.kind === "scarecrow");
-    if (sc) return sc;
+/* ---------------- enemy AI: hunt / steal / flee / taunt-bait ---------------- */
+function aiTarget(u) {
+  var gardeners = alive('garden');
+  if (!gardeners.length) return null;
+  var scare = gardeners.filter(function (g) { return g.type === 'scarecrow'; })[0];
+  if (u.taunt > 0 && scare) return scare;               /* taunt-baited */
+  gardeners.sort(function (a, b) {
+    var da = manhattan(u, a) + (a.hp <= 8 ? -2 : 0);    /* finish the wounded */
+    var db = manhattan(u, b) + (b.hp <= 8 ? -2 : 0);
+    return da - db;
+  });
+  return gardeners[0];
+}
+function aiMoveToward(u, gx, gy, wantRange) {
+  /* step along the cheapest path until inside wantRange of the goal */
+  var path = pathToward(u, gx, gy);
+  if (!path) return;
+  var budget = u.move;
+  for (var i = 0; i < path.length; i++) {
+    var t = path[i];
+    if (unitAt(t.x, t.y)) break;
+    var dNow = Math.abs(u.x - gx) + Math.abs(u.y - gy);
+    if (wantRange && dNow >= wantRange[0] && dNow <= wantRange[1]) break;
+    var cost = terrainAt(t.x, t.y) === '~' ? 2 : 1;
+    if (cost > budget) break;
+    budget -= cost; u.x = t.x; u.y = t.y;
   }
-  if (u.kind === "thief" && !u.carrying) return null; // goes for seeds
-  if (u.kind === "thief" && u.carrying) return null;  // flees
-  // prefer weakest reachable-ish player, scarecrow draws aggro up close
-  return players.sort((a, b) => (dist(u, a) + a.hp * 0.4) - (dist(u, b) + b.hp * 0.4))[0];
 }
 function enemyAct(u) {
-  if (!u.alive || u.escaped || S.phase !== "play") return;
-  let goal = null;
-  if (u.kind === "thief" && u.carrying) goal = { x: W - 1, y: u.y };
-  else if (u.kind === "thief" && !u.carrying) goal = seedTile();
-  const target = enemyTarget(u);
-  if (!goal && target) {
-    // best tile: in attack range of target, prefer sunbeam (pigeons like sun too)
-    let best = null, bestScore = 1e9;
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-      if (blocked(x, y)) continue;
-      const occ = unitAt(x, y); if (occ && occ.id !== u.id) continue;
-      const d = Math.abs(x - target.x) + Math.abs(y - target.y);
-      if (d < u.rmin || d > u.rmax) continue;
-      const path = pathTo(u, x, y); if (!path) continue;
-      const steps = path.length - 1;
-      const score = steps - (sunCols().includes(x) ? 1.5 : 0);
-      if (score < bestScore) { bestScore = score; best = { x, y, path }; }
+  if (!u.alive || S.over) return;
+  var pile = seedPile();
+  if (u.type === 'thief' && !u.carrying && pile) {
+    if (u.x === pile.x && u.y === pile.y) {
+      u.carrying = true; S.terrain[pile.y][pile.x] = '.';
+      log('🌰 Seed Thief grabbed the seed pile! It flees east — intercept it!');
+      addFx(u.x, u.y, '🌰 GOT IT!', 'info'); blip(740, 0.15, 'square');
+    } else {
+      aiMoveToward(u, pile.x, pile.y, null);
+      if (u.x === pile.x && u.y === pile.y) {
+        u.carrying = true; S.terrain[pile.y][pile.x] = '.';
+        log('🌰 Seed Thief grabbed the seed pile! It flees east — intercept it!');
+        addFx(u.x, u.y, '🌰 GOT IT!', 'info');
+      }
+      return;
     }
-    if (best) { moveAlong(u, best.path); }
-    else {
-      const path = pathTo(u, target.x, target.y);
-      if (path) moveAlong(u, path.slice(0, -1).concat([]));
-    }
-  } else if (goal) {
-    const path = pathTo(u, goal.x, goal.y);
-    if (path) moveAlong(u, path);
-    if (u.escaped) return;
   }
-  if (target && target.alive && canAttack(u, target)) {
-    dealDamage(u, target, undefined, u.kind === "king" ? "👑 Royal Screech" : u.name);
-  } else if (u.kind === "king" && target && dist(u, target) <= 3 && rng() < 0.5) {
-    // screech at the garden when it cannot reach a gardener
-    S.garden -= 2; log("👑 King Pigeon screeches at the flowerbeds! Garden −2 HP.");
-    addFloat(u, "📣 −2🌱", "sunf");
+  if (u.type === 'thief' && u.carrying) {
+    if (u.x >= W - 1) {
+      u.alive = false; u.escaped = true; S.seedsStolen++;
+      S.gardenHp = Math.max(0, S.gardenHp - 6);
+      log('💨 The Seed Thief escaped east with the seeds! Garden HP −6.');
+      checkEnd(); return;
+    }
+    aiMoveToward(u, W - 1, u.y, null);
+    if (u.x >= W - 1) log('⚠️ Seed Thief is at the east edge — one more turn and it is gone!');
+    return;
+  }
+  var target = aiTarget(u);
+  if (!target) return;
+  if (!canAttack(u, target)) aiMoveToward(u, target.x, target.y, u.range);
+  if (canAttack(u, target)) doAttack(u, target);
+  else if (pile && manhattan(u, pile) <= 1) {
+    S.gardenHp = Math.max(0, S.gardenHp - 2);
+    addFx(pile.x, pile.y, '🌱-2', 'dmg');
+    log('🐦 ' + u.name + ' pecks the garden beds! Garden HP −2.');
+    checkEnd();
+  }
+}
+
+/* ---------------- turn flow ---------------- */
+function beginRound() {
+  S.round++;
+  if (S.round > 1) {
+    S.sunX = (S.sunX + 1) % (W - 1);           /* sunbeam sweeps east, wraps */
+    log('☀️ Round ' + S.round + ' — sunbeam slides east to columns ' + (S.sunX + 1) + '–' + (S.sunX + 2) + '.');
+  }
+  if (S.round > 40) {                            /* dusk pressure: no stalemates */
+    S.gardenHp = Math.max(0, S.gardenHp - 1);
+    log('🌆 Dusk creeps in. Garden HP −1.');
+  }
+  S.units.forEach(function (u) {
+    if (!u.alive) return;
+    if (u.cd > 0) u.cd--;
+    if (u.beeCd > 0) u.beeCd--;
+    if (u.taunt > 0) u.taunt--;
+    u.moved = false;
+    if (u.side === 'garden' && inSun(u.x)) healUnit(u, 2);   /* sunbeam mends */
+  });
+  /* beehives sting pigeons loitering beside them */
+  for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) {
+    if (S.terrain[y][x] !== 'H') continue;
+    S.units.slice().forEach(function (u) {
+      if (u.alive && u.side === 'pigeon' && Math.abs(u.x - x) + Math.abs(u.y - y) <= 1) {
+        log('🐝 The beehive stings ' + u.name + ' for 2.');
+        hurt(u, 2, null);
+      }
+    });
+  }
+  S.queue = S.units.filter(function (u) { return u.alive; }).sort(function (a, b) {
+    if (b.speed !== a.speed) return b.speed - a.speed;
+    return (a.side === 'garden' ? 0 : 1) - (b.side === 'garden' ? 0 : 1);
+  });
+  checkEnd();
+}
+function checkEnd() {
+  if (S.over) return;
+  if (S.gardenHp <= 0 || alive('garden').length === 0) {
+    S.over = true; S.won = false;
+    log('🥀 The garden has fallen to the flock…');
+    return;
+  }
+  if (alive('pigeon').length === 0) {
+    if (S.level >= LEVELS.length - 1) {
+      S.over = true; S.won = true;
+      S.score += S.gardenHp * 10;
+      log('🏆 Every rooftop reclaimed! The King Pigeon abdicates.');
+    } else {
+      S.score += 250 + S.gardenHp * 5;
+      S.banner = '🌻 ROOFTOP RECLAIMED!'; S.bannerSub = 'The flock retreats east… next rooftop awaits';
+      log('🌻 Rooftop reclaimed! +250 and the gardeners patch up.');
+      var carry = LEVELS[S.level].gardeners.map(function (g) {
+        return S.units.filter(function (u) { return u.type === g[0]; })[0] || null;
+      });
+      startLevel(S.level + 1, carry);
+    }
+  }
+}
+var pumpTimer = null;
+function pump() {
+  if (S.over || S.paused) { render(); return; }
+  while (true) {
+    if (S.over) break;
+    if (!S.queue.length) { beginRound(); if (S.over) break; continue; }
+    var u = S.queue[0];
+    if (!u.alive) { S.queue.shift(); continue; }
+    S.current = u;
+    if (u.side === 'pigeon') {
+      if (!FAST) {
+        render();
+        clearTimeout(pumpTimer);
+        pumpTimer = setTimeout(function () {
+          S.queue.shift(); enemyAct(u); S.fx = S.fx.slice(-6); pump();
+        }, 480);
+        return;
+      }
+      S.queue.shift(); enemyAct(u); continue;
+    }
+    /* gardener turn */
+    if (TEST === 'bot') { S.queue.shift(); botAct(u); continue; }
+    if (TEST === 'lose') { S.queue.shift(); log('😴 ' + u.name + ' waits…'); continue; }
+    S.mode = 'move'; S.cursor = { x:u.x, y:u.y };
+    render();
+    return;
   }
   render();
 }
+function endTurn() {
+  if (S.current && S.queue[0] === S.current) S.queue.shift();
+  S.current = null; S.mode = 'move'; S.forecastPin = null;
+  checkEnd(); pump();
+}
 
-/* ---------- input ---------- */
-function clickTile(x, y) {
-  if (S.phase !== "play" || S.paused) return;
-  const u = active();
-  if (!u || u.side !== "player") return;
-  S.cursor = { x, y };
-  const clicked = unitAt(x, y);
-  if (S.mode === "ability") {
-    if (clicked && playerAbility(u, clicked)) return;
-    if (u.kind === "scarecrow") { playerAbility(u, null); return; }
-    log("🎯 Pick a valid target for " + u.name + "'s ability (Esc to cancel).");
+/* ---------------- greedy playtest bot ----------------
+   Scores every reachable tile x every attack: lethal first, then damage,
+   sunbeam tiles, thief interception, healing, taunting, bee summoning. */
+function botAct(u) {
+  if (!u.alive || S.over) return;
+  if (u.type === 'beekeeper') {
+    var hurtAlly = alive('garden').filter(function (g) { return g.hp <= g.maxHp - 9; })
+      .sort(function (a, b) { return a.hp - b.hp; })[0];
+    if (hurtAlly && u.cd === 0 && manhattan(u, hurtAlly) <= 3) { useAbility(u, hurtAlly); return; }
+    if (u.beeCd === 0 && summonBee(u)) { /* bee summoned, still act below */ }
+  }
+  if (u.type === 'scarecrow' && u.cd === 0) {
+    var near = alive('pigeon').filter(function (e) { return manhattan(u, e) <= 3; }).length;
+    if (near >= 2) { useAbility(u); return; }
+  }
+  if (u.type === 'maya' && u.cd === 0) {
+    var inSoak = alive('pigeon').filter(function (e) { return manhattan(u, e) <= 2; });
+    if (inSoak.length >= 2) { useAbility(u); return; }
+  }
+  var reach = reachable(u).dist;
+  var best = null;
+  Object.keys(reach).forEach(function (k) {
+    var p = k.split(','), tx = +p[0], ty = +p[1];
+    var ox = u.x, oy = u.y; u.x = tx; u.y = ty;
+    alive('pigeon').forEach(function (e) {
+      if (!canAttack(u, e)) return;
+      var modes = ['normal'];
+      if (u.type === 'catapult' && u.cd === 0 && inSun(tx)) modes.push('mega');
+      if (u.type === 'bee' && u.cd === 0) modes.push('sting');
+      modes.forEach(function (mode) {
+        var f = mode === 'sting'
+          ? { dmg: 7 + (inSun(tx) ? 3 : 0), splash: 0 }
+          : forecast(u, e, mode);
+        var splashValue = 0;
+        if (f.splash) alive('pigeon').forEach(function (o) {
+          if (o !== e && manhattan(o, e) <= 1) splashValue += Math.min(f.splash, o.hp);
+        });
+        var score = Math.min(f.dmg, e.hp) * 10 + splashValue * 8
+          + (f.dmg >= e.hp ? 120 : 0)
+          + (e.type === 'thief' ? 90 : 0) + (e.carrying ? 160 : 0)
+          + (e.boss ? 25 : 0)
+          + (inSun(tx) ? 18 : 0)
+          - reach[k] * 1.5;
+        if (!best || score > best.score) best = { score:score, x:tx, y:ty, target:e, mode:mode };
+      });
+    });
+    /* no attack from here: value closing distance + sunbeam + thief chase */
+    var foes = alive('pigeon');
+    if (foes.length) {
+      var nearest = Math.min.apply(null, foes.map(function (e) {
+        return manhattan(u, e) - (e.type === 'thief' ? 2 : 0);
+      }));
+      var idleScore = -nearest * 6 + (inSun(tx) ? 14 : 0) - reach[k];
+      if (!best || idleScore > best.score) best = { score:idleScore, x:tx, y:ty, target:null, mode:'move' };
+    }
+    u.x = ox; u.y = oy;
+  });
+  if (!best) return;
+  u.x = best.x; u.y = best.y; u.moved = true;
+  if (best.target && best.target.alive) {
+    if (best.mode === 'mega' || best.mode === 'sting') useAbility(u, best.target);
+    else doAttack(u, best.target);
+  } else if (u.type === 'beekeeper' && u.cd === 0) {
+    var ally = alive('garden').filter(function (g) { return g.hp < g.maxHp && manhattan(u, g) <= 3; })
+      .sort(function (a, b) { return a.hp - b.hp; })[0];
+    if (ally) useAbility(u, ally);
+  } else if (u.type === 'scarecrow' && u.cd === 0 &&
+             alive('pigeon').some(function (e) { return manhattan(u, e) <= 3; })) {
+    useAbility(u);
+  } else if (u.type === 'maya' && u.cd === 0 &&
+             alive('pigeon').some(function (e) { return manhattan(u, e) <= 2; })) {
+    useAbility(u);
+  }
+  checkEnd();
+}
+
+/* ---------------- WebAudio blips ---------------- */
+var audioCtx = null;
+function blip(freq, dur, type) {
+  if (S.muted || FAST) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio is a garnish, never a blocker */ }
+}
+
+/* ---------------- rendering ---------------- */
+var $ = function (id) { return document.getElementById(id); };
+var TERRAIN_FACE = { P:'🪴', '~':'💧', H:'🐝', S:'🌰' };
+var TERRAIN_NAME = { P:'pot cover', '~':'puddle', H:'beehive', S:'seed pile' };
+function highlights() {
+  var move = {}, atk = {}, abil = {};
+  var u = S.current;
+  if (!u || u.side !== 'garden' || S.over || TEST) return { move:move, atk:atk, abil:abil };
+  if (S.mode === 'move') {
+    if (!u.moved) {
+      var d = reachable(u).dist;
+      Object.keys(d).forEach(function (k) { if (d[k] > 0) move[k] = true; });
+    }
+    attackTargets(u).forEach(function (t) { atk[key(t.x, t.y)] = t; });
+  } else if (S.mode === 'ability') {
+    if (u.type === 'catapult' || u.type === 'bee') {
+      alive('pigeon').forEach(function (t) {
+        var dd = manhattan(u, t);
+        var r = u.type === 'bee' ? [1, 1] : u.range;
+        if (dd >= r[0] && dd <= r[1]) abil[key(t.x, t.y)] = t;
+      });
+    } else if (u.type === 'beekeeper') {
+      alive('garden').forEach(function (t) {
+        if (manhattan(u, t) <= 3) abil[key(t.x, t.y)] = t;
+      });
+    }
+  }
+  return { move:move, atk:atk, abil:abil };
+}
+function render() {
+  /* header stats */
+  $('stats').innerHTML =
+    '<span class="pill">🏠 ' + LEVELS[S.level].name.split('·')[0].trim() + ' ' + (S.level + 1) + '/3</span>' +
+    '<span class="pill">🔁 Round ' + Math.max(1, S.round) + '</span>' +
+    '<span class="pill garden">🌱 Garden HP ' + S.gardenHp + '/' + S.gardenMax + '</span>' +
+    '<span class="pill">⭐ Score ' + S.score + '</span>';
+  /* initiative bar: current first, then queue, done units faded */
+  var order = S.queue.slice();
+  var done = S.units.filter(function (u) { return u.alive && order.indexOf(u) < 0; });
+  var chips = '<span class="lbl">TURN ORDER ▸</span>';
+  order.concat(done).forEach(function (u, i) {
+    var cls = 'init-chip' + (u.side === 'pigeon' ? ' enemy' : '') +
+      (i === 0 && !S.over ? ' now' : '') + (i >= order.length ? ' done' : '');
+    chips += '<div class="' + cls + '" title="' + u.name + ' HP ' + u.hp + '/' + u.maxHp + '">' +
+      u.face + (u.boss ? '👑' : '') +
+      '<span class="hpmini"><i style="width:' + Math.round(100 * u.hp / u.maxHp) + '%"></i></span></div>';
+  });
+  $('initiative').innerHTML = chips;
+  /* sunbeam label tracks the golden columns */
+  var sunLabel = $('sun-label');
+  sunLabel.textContent = '☀️ SUNBEAM +3 →';
+  sunLabel.style.left = (10 + S.sunX * 79) + 'px';
+  /* board */
+  var hl = highlights();
+  var html = '';
+  for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) {
+    var t = S.terrain[y][x];
+    var cls = 'tile' + ((x + y) % 2 ? ' alt' : '') + (t === 'r' ? ' roof' : '') + (inSun(x) ? ' sun' : '');
+    if (hl.move[key(x, y)]) cls += ' move-ok';
+    if (hl.atk[key(x, y)]) cls += ' atk-ok';
+    if (hl.abil[key(x, y)]) cls += ' ability-ok';
+    if (!TEST && S.cursor.x === x && S.cursor.y === y && S.current && S.current.side === 'garden') cls += ' cursor';
+    html += '<div class="' + cls + '" data-x="' + x + '" data-y="' + y + '">';
+    if (TERRAIN_FACE[t]) {
+      html += '<span class="terrain' + (t === 'S' || t === 'H' ? ' big' : '') + '">' + TERRAIN_FACE[t] + '</span>' +
+        '<span class="terrain-label">' + TERRAIN_NAME[t] + '</span>';
+    }
+    var u = unitAt(x, y);
+    if (u) {
+      var badges = (u.boss ? '👑' : '') + (u.carrying ? '🌰' : '') + (u.taunt > 0 ? '💢' : '') +
+        (u.side === 'garden' && inSun(x) ? '☀️' : '');
+      html += '<div class="unit ' + (u.side === 'pigeon' ? 'enemy' : '') + (u.boss ? ' boss' : '') +
+        (S.current === u && !S.over ? ' active' : '') + '">' +
+        '<span class="badges">' + badges + '</span>' +
+        '<span class="face">' + u.face + '</span>' +
+        '<span class="tag">' + u.name.split(' ')[0] + '</span></div>' +
+        '<div class="hpbar' + (u.side === 'pigeon' ? ' enemy' : '') + '"><i style="width:' +
+        Math.round(100 * u.hp / u.maxHp) + '%"></i><span>' + u.hp + '/' + u.maxHp + '</span></div>';
+    }
+    html += '</div>';
+  }
+  $('board').innerHTML = html;
+  /* floating fx */
+  S.fx.forEach(function (f) {
+    var el = document.createElement('div');
+    el.className = 'fx ' + f.cls; el.textContent = f.text;
+    el.style.left = (10 + f.x * 79) + 'px'; el.style.top = (34 + f.y * 79) + 'px';
+    el.style.width = '76px';
+    $('board-wrap').appendChild(el);
+    if (!FAST) setTimeout(function () { el.remove(); }, 1200);
+  });
+  if (!FAST) S.fx = [];
+  renderPanel(hl);
+  /* banner + overlay */
+  var banner = $('banner');
+  if (S.banner) {
+    banner.innerHTML = S.banner + (S.bannerSub ? '<small>' + S.bannerSub + '</small>' : '');
+    banner.classList.remove('hidden');
+    if (!FAST) setTimeout(function () { S.banner = ''; banner.classList.add('hidden'); }, 2100);
+  } else banner.classList.add('hidden');
+  var ov = $('overlay');
+  if (S.over) {
+    ov.innerHTML = S.won
+      ? '<h1>🏆🌻 VICTORY!</h1><p>All three rooftops reclaimed. Final score <b>' + S.score +
+        '</b> · ' + S.kills + ' pigeons beaten · ' + S.sunKills + ' sunbeam kills · Garden HP ' +
+        S.gardenHp + ' left. The King Pigeon abdicates at dawn.</p>' +
+        '<button onclick="location.reload()">Play again</button>'
+      : '<h1>🥀 The Garden Falls</h1><p>The flock wins this dawn. Score <b>' + S.score +
+        '</b> · reached ' + LEVELS[S.level].name + ', round ' + S.round +
+        '. Tip: end turns inside the sunbeam — it moves east every round, so plan one round ahead.</p>' +
+        '<button onclick="location.reload()">Try again</button>';
+    ov.classList.remove('hidden');
+  } else if (S.paused) {
+    ov.innerHTML = '<h1>⏸️ Paused</h1><p>Press P to resume. The sunbeam waits for no pigeon… except now.</p>';
+    ov.classList.remove('hidden');
+  } else ov.classList.add('hidden');
+}
+function renderPanel(hl) {
+  var u = S.current;
+  var card = $('unit-card'), fc = $('forecast');
+  if (S.over) {
+    card.innerHTML = '<h2>' + (S.won ? '🏆 Garden saved!' : '🥀 Garden lost') + '</h2>' +
+      '<div class="sub">Score ' + S.score + ' · seed ' + SEED + ' · share this run with ?seed=' + SEED + '</div>';
+  } else if (u) {
+    var t = TYPES[u.type];
+    card.innerHTML = '<h2>' + u.face + ' ' + u.name + (u.boss ? ' 👑' : '') + '</h2>' +
+      '<div class="sub">HP ' + u.hp + '/' + u.maxHp + ' · move ' + u.move + ' · range ' +
+      u.range[0] + (u.range[1] > u.range[0] ? '–' + u.range[1] : '') + ' · dmg ' + u.dmg +
+      (inSun(u.x) ? ' · <b>☀️ IN SUNBEAM</b>' : ' · 🌑 in shadow') + '<br>' + t.blurb +
+      (u.side === 'garden' && t.ability
+        ? '<br>Ability: <b>' + t.ability + '</b>' + (u.cd > 0 ? ' (ready in ' + u.cd + ')' :
+          u.type === 'catapult' && !inSun(u.x) ? ' (needs a sunbeam tile!)' : ' — READY (A)')
+        : '') + '</div>';
+  }
+  /* forecast: pinned (shot), hovered enemy, or cursor enemy */
+  var target = S.forecastPin;
+  if (!target && u && u.side === 'garden') {
+    var hx = S.hover ? S.hover.x : S.cursor.x, hy = S.hover ? S.hover.y : S.cursor.y;
+    var cand = unitAt(hx, hy);
+    if (cand && cand.side === 'pigeon' && canAttack(u, cand)) target = cand;
+  }
+  if (target && u && target.alive) {
+    var mode = S.mode === 'ability' && u.type === 'catapult' ? 'mega' : 'normal';
+    var f = forecast(u, target, mode);
+    fc.innerHTML = '<h3>Damage forecast</h3><div class="big">' + u.face + ' → ' + target.face +
+      ' ' + f.dmg + ' dmg ' + (f.lethal ? '<span class="lethal">LETHAL!</span>' : '') + '</div>' +
+      '<div class="math">' + f.lines.join(' · ') +
+      (f.splash ? '<br>🍅 splash ' + f.splash + ' to pigeons beside the target' : '') +
+      '<br>' + target.name + ' HP ' + target.hp + ' → ' + Math.max(0, target.hp - f.dmg) + '</div>';
+  } else {
+    fc.innerHTML = '<h3>Damage forecast</h3><div class="math">Hover a <span class="k-red">red pigeon</span> ' +
+      'to preview exact damage — sunbeam, shadow and flowerpot cover included. ' +
+      'Blue tiles move, red pigeons attack. End the turn in sunlight when you can: ' +
+      'it heals +2 and your next hit lands +3 harder.</div>';
+  }
+  /* buttons */
+  var mine = u && u.side === 'garden' && !S.over && !TEST;
+  $('btn-ability').disabled = !mine || !abilityReady(u);
+  $('btn-ability').textContent = mine && TYPES[u.type].ability
+    ? TYPES[u.type].ability + ' (A)' + (u.cd > 0 ? ' · ' + u.cd : '') : 'Ability (A)';
+  $('btn-ability').className = S.mode === 'ability' ? 'armed' : '';
+  $('btn-bee').disabled = !mine || u.type !== 'beekeeper' || u.beeCd > 0;
+  $('btn-wait').disabled = !mine;
+  $('btn-mute').textContent = S.muted ? 'Unmute (M)' : 'Mute (M)';
+  $('log').innerHTML = S.log.slice(-6).map(function (m) { return '<div>' + m + '</div>'; }).join('');
+}
+
+/* ---------------- input ---------------- */
+function playerAct(x, y) {
+  var u = S.current;
+  if (!u || u.side !== 'garden' || S.over || S.paused || TEST) return;
+  var clicked = unitAt(x, y);
+  if (S.mode === 'ability') {
+    if (u.type === 'catapult' || u.type === 'bee') {
+      if (clicked && clicked.side === 'pigeon') {
+        var d = manhattan(u, clicked), r = u.type === 'bee' ? [1, 1] : u.range;
+        if (d >= r[0] && d <= r[1]) { useAbility(u, clicked); endTurn(); return; }
+      }
+    } else if (u.type === 'beekeeper') {
+      if (clicked && clicked.side === 'garden' && manhattan(u, clicked) <= 3) {
+        useAbility(u, clicked); endTurn(); return;
+      }
+    }
+    S.mode = 'move'; render(); return;
+  }
+  if (clicked && clicked.side === 'pigeon' && canAttack(u, clicked)) {
+    doAttack(u, clicked); endTurn(); return;
+  }
+  if (!u.moved && !clicked && !blocked(x, y)) {
+    var reach = reachable(u).dist;
+    if (reach[key(x, y)] > 0) {
+      u.x = x; u.y = y; u.moved = true;
+      blip(440, 0.07, 'sine');
+      log(u.face + ' ' + u.name + ' moves' + (inSun(x) ? ' into the ☀️ sunbeam!' : '.'));
+      if (attackTargets(u).length === 0 && !abilityReady(u)) { endTurn(); return; }
+      render(); return;
+    }
+  }
+  render();
+}
+function pressAbility() {
+  var u = S.current;
+  if (!u || u.side !== 'garden' || S.over || TEST) return;
+  if (!abilityReady(u)) {
+    log(u.type === 'catapult' && !inSun(u.x)
+      ? '☀️ Mega Tomato needs a sunbeam tile — move into the light first!'
+      : '⏳ ' + TYPES[u.type].ability + ' is recharging (' + u.cd + ' rounds).');
     render(); return;
   }
-  if (clicked && clicked.side === "enemy" && canAttack(u, clicked) && !S.hasActed) { playerAttack(u, clicked); return; }
-  if (!S.hasMoved && !S.hasActed && playerMove(u, x, y)) return;
-  if (clicked && clicked.side === "enemy") {
-    S.hover = clicked.id;
-    log("🎯 " + clicked.name + " is out of " + u.name + "'s range (" + u.rmin + "–" + u.rmax + ") — move closer, ideally into ☀️.");
-  }
+  if (u.type === 'maya' || u.type === 'scarecrow') { useAbility(u); endTurn(); return; }
+  S.mode = S.mode === 'ability' ? 'move' : 'ability';
+  log(S.mode === 'ability'
+    ? '🎯 Choose a target for ' + TYPES[u.type].ability + ' (purple).'
+    : 'Ability cancelled.');
   render();
 }
-document.addEventListener("keydown", (e) => {
-  if (!S) return;
-  const k = e.key.toLowerCase();
-  if (k === "m") { muted = !muted; render(); return; }
-  if (k === "p") { S.paused = !S.paused; render(); return; }
-  if (S.phase !== "play" || S.paused) return;
-  const u = active(); if (!u || u.side !== "player") return;
-  const moves = { arrowup: [0,-1], w: [0,-1], arrowdown: [0,1], s: [0,1], arrowleft: [-1,0], a: null, arrowright: [1,0], d: [1,0] };
-  if (k === "a") { toggleAbility(); return; }
-  if (moves[k]) { S.cursor.x = Math.max(0, Math.min(W - 1, S.cursor.x + moves[k][0])); S.cursor.y = Math.max(0, Math.min(H - 1, S.cursor.y + moves[k][1])); const c = unitAt(S.cursor.x, S.cursor.y); S.hover = c && c.side === "enemy" ? c.id : null; render(); e.preventDefault(); return; }
-  if (k === "enter") clickTile(S.cursor.x, S.cursor.y);
-  if (k === " ") { playerWait(u); e.preventDefault(); }
-  if (k === "escape") { S.mode = "attack"; render(); }
-  if (k === "b") summonBee(u);
-});
-function toggleAbility() {
-  const u = active(); if (!u || u.side !== "player" || S.hasActed) return;
-  if (u.kind === "scarecrow") { playerAbility(u, null); return; }
-  S.mode = S.mode === "ability" ? "attack" : "ability";
-  log(S.mode === "ability" ? "✨ " + u.ability + " — click a target." : "↩️ Back to normal attack.");
-  render();
-}
-
-/* ---------- rendering ---------- */
-const SHORT = { sprayer: "Maya", scarecrow: "Scarecrow", catapult: "Catapult", beekeeper: "Beekeeper", bee: "Bee", pigeon: "Pigeon", spitter: "Spitter", thief: "Seed Thief", fat: "Fat Pigeon", king: "👑 KING" };
-const TERR = { P: ["🪴", "pot cover"], W: ["💧", "puddle slow"], H: ["🍯", "beehive"], S: ["🌰", "seed pile"], G: ["🌻", "garden"] };
-function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
-function render() {
-  const u = active();
-  const L = LEVELS[S.level];
-  const sun = sunCols(), nextSun = sunCols(S.round + 1);
-  let moveTiles = {}, atkTiles = new Set(), aoeTiles = new Set();
-  if (u && u.side === "player" && S.phase === "play" && !S.hasActed) {
-    if (!S.hasMoved) moveTiles = reachable(u).cost;
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-      const d = Math.abs(x - u.x) + Math.abs(y - u.y);
-      if (d >= u.rmin && d <= u.rmax) atkTiles.add(key(x, y));
-    }
-    if (S.hover) {
-      const hov = S.units.find(x => x.id === S.hover);
-      if (hov && u.kind === "catapult" && canAttack(u, hov))
-        for (const [dx, dy] of [[0,0],[1,0],[-1,0],[0,1],[0,-1]])
-          if (inB(hov.x + dx, hov.y + dy)) aoeTiles.add(key(hov.x + dx, hov.y + dy));
-    }
-  }
-  let tiles = "";
-  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    const t = terrAt(x, y), cls = ["tile", "roof"];
-    if ((x + y) % 2) cls.push("alt");
-    if (sun.includes(x)) cls.push("sun"); else if (nextSun.includes(x)) cls.push("sunnext");
-    if (t === "W") cls.push("puddle"); if (t === "S") cls.push("seed");
-    if (moveTiles[key(x, y)] !== undefined && !(x === u.x && y === u.y)) cls.push("move");
-    if (aoeTiles.has(key(x, y))) cls.push("aoe");
-    else if (atkTiles.has(key(x, y)) && unitAt(x, y) && unitAt(x, y).side === "enemy") cls.push("atk");
-    else if (atkTiles.has(key(x, y))) cls.push("atkall");
-    if (S.cursor.x === x && S.cursor.y === y) cls.push("cursor");
-    const occ = unitAt(x, y);
-    let inner = "";
-    if (sun.includes(x) && y === 0) inner += '<span class="sunmark">☀️</span>';
-    if (TERR[t] && !occ) inner += '<span class="terr">' + TERR[t][0] + '</span><span class="tlabel">' + TERR[t][1] + "</span>";
-    else if (TERR[t] && occ) inner += '<span class="tlabel">' + TERR[t][1] + "</span>";
-    if (occ) {
-      const pct = Math.max(0, Math.round(100 * occ.hp / occ.maxhp));
-      const hcls = pct <= 30 ? "low" : pct <= 60 ? "mid" : "";
-      inner += '<div class="unit ' + occ.side + (u && occ.id === u.id ? " active" : "") + (S.doneIds.has(occ.id) ? " done" : "") + '">'
-        + (occ.carrying ? '<span class="badge">💰</span>' : occ.taunted > 0 ? '<span class="badge">💢</span>' : "")
-        + (inSun(occ) ? '<span class="sunbadge">☀️</span>' : "")
-        + '<span class="face"' + (occ.kind === "king" ? ' style="font-size:23px"' : "") + ">" + occ.face + (occ.kind === "king" ? "🕊️" : "") + "</span>"
-        + '<span class="uname">' + esc(SHORT[occ.kind] || occ.name) + "</span>"
-        + '<div class="hpbar"><div class="hpfill ' + hcls + '" style="width:' + pct + '%"></div></div>'
-        + '<span class="hpnum">' + occ.hp + "/" + occ.maxhp + "</span></div>";
-    }
-    tiles += '<div class="' + cls.join(" ") + '" data-x="' + x + '" data-y="' + y + '">' + inner + "</div>";
-  }
-  const now = Date.now();
-  S.floats = S.floats.filter(f => now - f.t < 1200);
-  let floats = "";
-  for (const f of S.floats)
-    floats += '<div class="float ' + f.cls + '" style="left:' + (10 + f.x * 65) + "px;top:" + (8 + f.y * 65) + 'px">' + esc(f.text) + "</div>";
-
-  const order = S.units.filter(x => x.alive || x.escaped)
-    .slice().sort((a, b) => b.speed - a.speed || a.id - b.id)
-    .map(x => '<span class="chip ' + x.side + (u && x.id === u.id ? " active" : "") + (S.doneIds.has(x.id) ? " done" : "") + (!x.alive ? " dead" : "") + '"><span class="cf">' + x.face + "</span>" + esc(x.name) + " " + Math.max(0, x.hp) + "♥</span>").join("");
-
-  let forecastHtml = "Hover / tap a pigeon in <b style='color:#c62828'>red range</b> to see the damage forecast. Blue tiles = move range.";
-  const hov = S.hover ? S.units.find(x => x.id === S.hover) : null;
-  if (u && hov && hov.alive && u.side === "player") {
-    if (S.mode === "ability" && u.kind === "beekeeper" && hov.side === "player")
-      forecastHtml = "🍯 <b>Honey Heal</b> → " + esc(hov.name) + ": <span class='dmg'>+" + (8 + (inSun(u) ? 3 : 0)) + " HP</span>";
-    else if (canAttack(u, hov)) {
-      const base = S.mode === "ability" && u.kind === "catapult" ? 7 : S.mode === "ability" && u.kind === "sprayer" ? 2 : undefined;
-      const f = forecast(u, hov, base);
-      forecastHtml = "🎯 <b>" + esc(u.name) + "</b> → <b>" + esc(hov.name) + "</b> (" + hov.hp + " HP): <span class='dmg'>" + f.dmg + " dmg</span>"
-        + (u.kind === "catapult" ? " + splash" : "") + (f.notes.length ? "<br>" + f.notes.join(" · ") : "")
-        + "<br>10% crit → " + f.crit + (f.lethal ? " &nbsp;<span class='kill'>💀 LETHAL!</span>" : "");
-    } else forecastHtml = "🎯 <b>" + esc(hov.name) + "</b> " + hov.hp + "/" + hov.maxhp + " HP — out of " + esc(u.name) + "'s range (" + u.rmin + "–" + u.rmax + ").";
-  }
-
-  const activeHtml = u ? '<span class="big">' + u.face + " " + esc(u.name) + "</span> · " + esc(u.role)
-    + '<div class="statrow"><span class="stat">♥ ' + Math.max(0, u.hp) + "/" + u.maxhp + '</span><span class="stat">👟 move ' + u.move + '</span><span class="stat">🎯 range ' + u.rmin + "–" + u.rmax + '</span><span class="stat">⚔️ dmg ' + u.dmg + "</span>"
-    + (inSun(u) ? '<span class="stat sunstat">☀️ IN SUNBEAM ' + (u.side === "player" ? "+3 dmg, +2 HP/turn" : "+1 dmg") + "</span>" : '<span class="stat">🌥️ in shadow' + (u.side === "enemy" ? " −2 dmg" : "") + "</span>") + "</div>"
-    + '<div style="margin-top:3px">✨ ' + esc(u.ability) + "</div>"
-    : "—";
-
-  const isPlayerTurn = u && u.side === "player" && S.phase === "play" && !S.paused;
-  let overlay = "";
-  if (S.paused) overlay = '<div class="overlay"><div class="card"><h2>⏸️ Paused</h2><p>The pigeons wait. Politely. For now.</p><button onclick="togglePause()">▶ Resume (P)</button></div></div>';
-  else if (S.phase === "levelwon") overlay = '<div class="overlay"><div class="card"><h2>🎉 Roof Cleared!</h2><p>' + esc(L.name) + ' is safe. Garden HP ' + S.garden + "/" + S.gardenMax + " · " + S.kills + ' pigeons defeated.</p><div class="score">⭐ Score ' + S.score + "</div><button onclick=\"nextLevel()\">Next roof ▶ " + esc(LEVELS[S.level + 1].name) + "</button></div></div>";
-  else if (S.phase === "won") overlay = '<div class="overlay"><div class="card"><h2>👑 ROOFTOP SAVED!</h2><p>The King Pigeon abdicates. The tomatoes ripen in peace, and the sunbeam — your artillery — moves on.</p><div class="score">⭐ Final score ' + S.score + "<br>🕊️ " + S.kills + " pigeons defeated · ☀️ " + S.sunHits + " sunbeam hits · 🌱 Garden " + S.garden + "/" + S.gardenMax + " HP</div><button onclick=\"restart()\">↻ Play again</button></div></div>";
-  else if (S.phase === "lost") overlay = '<div class="overlay"><div class="card"><h2>🥀 The Pigeons Win…</h2><p>' + (S.garden <= 0 ? "The garden is wrecked and the seeds are gone." : "Every gardener is down for the count.") + ' The flock coos in triumph.</p><div class="score">⭐ Score ' + S.score + " · reached " + esc(L.name) + '</div><button onclick="restart()">↻ Try again — chase the sunbeam!</button></div></div>';
-
-  $("#app").innerHTML =
-    "<header><h1>🌻 Rooftop Garden Tactics</h1><span class='tagline'>☀️ sunbeams are your artillery</span>"
-    + "<div class='headstats'><span>" + esc(L.name) + "</span><span>🔄 Round " + S.round + "</span><span class='garden'>🌱 Garden " + Math.max(0, S.garden) + "/" + S.gardenMax + " HP</span><span>⭐ " + S.score + "</span></div></header>"
-    + "<main><div id='boardwrap'><div id='sunbanner'>☀️ SUNBEAM cols " + sun.map(c => c + 1).join("–") + ": gardeners +3 dmg &amp; heal · shadow pigeons −2 · sweeps east →</div>"
-    + "<div id='board'>" + tiles + floats + "</div>"
-    + "<div class='keys'>🖱️ blue = move · red = attack · WASD+Enter · A ability · B bee · Space wait · P pause · M mute" + (muted ? " (muted 🔇)" : "") + "</div></div>"
-    + "<aside id='side'>"
-    + "<div class='panel'><h2>🎯 Objective</h2><div id='objective'>" + esc(L.objective) + "</div></div>"
-    + "<div class='panel'><h2>⏱️ Turn order (initiative)</h2><div id='turnorder'>" + order + "</div></div>"
-    + "<div class='panel'><h2>" + (u && u.side === "enemy" ? "🕊️ Enemy turn" : "▶️ Your move") + "</h2><div id='activecard'>" + activeHtml + "</div></div>"
-    + "<div class='panel' id='forecast'>" + forecastHtml + "</div>"
-    + "<div class='btnrow'>"
-    + "<button id='btn-ability' class='" + (S.mode === "ability" ? "armed" : "") + "'" + (isPlayerTurn && !S.hasActed ? "" : " disabled") + ">✨ Ability (A)</button>"
-    + (u && u.kind === "beekeeper" ? "<button id='btn-bee' class='secondary'" + (isPlayerTurn && !S.hasActed && !S.beeUsed ? "" : " disabled") + ">🐝 Summon Bee (B)</button>" : "")
-    + "<button id='btn-wait' class='secondary'" + (isPlayerTurn ? "" : " disabled") + ">⏳ Wait (Space)</button>"
-    + "<button id='btn-pause' class='secondary'>⏸️</button><button id='btn-mute' class='secondary'>" + (muted ? "🔇" : "🔊") + "</button>"
-    + "<button id='btn-restart' class='secondary'>↻ Restart</button></div>"
-    + "<div class='panel'><h2>📜 Battle log</h2><div id='log'>" + S.log.slice(0, 4).map(m => "<div>" + esc(m) + "</div>").join("") + "</div></div>"
-    + "<div class='panel legend'>🪴 pot = cover (−2 dmg, blocked) · 💧 puddle = slow (2 move) · 🍯 beehive blocked · 🌰 seed pile — thieves steal it (−4🌱) · 🔵 move range · 🔴 attack range · 🟠 tomato splash</div>"
-    + "</aside></main>" + overlay;
-
-  document.querySelectorAll(".tile").forEach(t => {
-    const x = +t.dataset.x, y = +t.dataset.y;
-    t.addEventListener("click", () => clickTile(x, y));
-    t.addEventListener("mouseenter", () => {
-      const occ = unitAt(x, y);
-      const newHover = occ ? occ.id : null;
-      if (newHover !== S.hover) { S.hover = newHover; S.cursor = { x, y }; render(); }
-    });
+document.addEventListener('DOMContentLoaded', function () {
+  $('board').addEventListener('click', function (ev) {
+    var tile = ev.target.closest('.tile');
+    if (tile) { S.cursor = { x:+tile.dataset.x, y:+tile.dataset.y }; playerAct(+tile.dataset.x, +tile.dataset.y); }
   });
-  const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener("click", fn); };
-  bind("#btn-ability", toggleAbility);
-  bind("#btn-bee", () => summonBee(active()));
-  bind("#btn-wait", () => playerWait(active()));
-  bind("#btn-pause", togglePause);
-  bind("#btn-mute", () => { muted = !muted; render(); });
-  bind("#btn-restart", restart);
+  $('board').addEventListener('mousemove', function (ev) {
+    var tile = ev.target.closest('.tile');
+    if (tile) {
+      var nx = +tile.dataset.x, ny = +tile.dataset.y;
+      if (!S.hover || S.hover.x !== nx || S.hover.y !== ny) { S.hover = { x:nx, y:ny }; renderPanel(highlights()); }
+    }
+  });
+  $('btn-ability').addEventListener('click', pressAbility);
+  $('btn-bee').addEventListener('click', function () {
+    var u = S.current;
+    if (u && u.side === 'garden' && summonBee(u)) render();
+  });
+  $('btn-wait').addEventListener('click', function () {
+    if (S.current && S.current.side === 'garden') { log('⏸️ ' + S.current.name + ' waits.'); endTurn(); }
+  });
+  $('btn-pause').addEventListener('click', togglePause);
+  $('btn-mute').addEventListener('click', function () { S.muted = !S.muted; render(); });
+  $('btn-restart').addEventListener('click', function () { location.reload(); });
+  document.addEventListener('keydown', function (ev) {
+    var k = ev.key.toLowerCase();
+    if (k === 'p') { togglePause(); return; }
+    if (k === 'm') { S.muted = !S.muted; render(); return; }
+    if (S.paused || S.over || TEST) return;
+    var dx = 0, dy = 0;
+    /* arrows + W/S/D/Q move the cursor (A is reserved for Ability) */
+    if (k === 'arrowleft' || k === 'q') dx = -1;
+    else if (k === 'arrowright' || k === 'd') dx = 1;
+    else if (k === 'arrowup' || k === 'w') dy = -1;
+    else if (k === 'arrowdown' || k === 's') dy = 1;
+    if (dx || dy) {
+      S.cursor.x = clamp(S.cursor.x + dx, 0, W - 1);
+      S.cursor.y = clamp(S.cursor.y + dy, 0, H - 1);
+      ev.preventDefault(); render(); return;
+    }
+    if (k === 'enter') { playerAct(S.cursor.x, S.cursor.y); }
+    else if (k === 'a') pressAbility();
+    else if (k === 'b') { var u = S.current; if (u && u.side === 'garden' && summonBee(u)) render(); }
+    else if (k === ' ') {
+      ev.preventDefault();
+      if (S.current && S.current.side === 'garden') { log('⏸️ ' + S.current.name + ' waits.'); endTurn(); }
+    }
+  });
+  boot();
+});
+function togglePause() {
+  if (S.over) return;
+  S.paused = !S.paused;
+  if (!S.paused) pump(); else { clearTimeout(pumpTimer); render(); }
 }
-function togglePause() { S.paused = !S.paused; render(); if (!S.paused) { const u = active(); if (u && u.side === "enemy" && S.phase === "play") setTimeout(() => { enemyAct(u); finishTurn(u); }, 500); } }
-function nextLevel() { loadLevel(S.level + 1); render(); }
-function restart() { seed = parseInt(params.get("seed") || "20261214", 10) || 20261214; uid = 0; newCampaign(); render(); }
-window.togglePause = togglePause; window.nextLevel = nextLevel; window.restart = restart;
 
-/* ---------- deterministic screenshot states ---------- */
-function place(kind, x, y, hp) {
-  const u = S.units.find(v => v.kind === kind && v.alive);
-  if (u) { u.x = x; u.y = y; if (hp) u.hp = hp; }
+/* ---------------- screenshot states (?shot=1..4) ---------------- */
+function place(type, x, y, hp) {
+  var u = S.units.filter(function (g) { return g.type === type && g.alive; })[0];
+  if (!u) { u = makeUnit(type, x, y); S.units.push(u); }
+  u.x = x; u.y = y; if (hp) u.hp = hp;
   return u;
 }
-function shotSetup(n) {
-  uid = 0;
-  S = { level: 0, score: 0, kills: 0, sunHits: 0, totalRounds: 0, over: false, won: false };
-  if (n === 1) {
-    loadLevel(0); S.round = 1; // sunbeam columns 4-5
-    place("sprayer", 3, 3); place("scarecrow", 2, 2); place("catapult", 1, 5); place("beekeeper", 2, 4);
-    const pig = place("pigeon", 6, 3, 9); place("thief", 8, 3);
-    S.units.filter(u => u.kind === "pigeon")[1].x = 7; S.units.filter(u => u.kind === "pigeon")[1].y = 1;
-    S.units.filter(u => u.kind === "pigeon")[2].x = 7; S.units.filter(u => u.kind === "pigeon")[2].y = 5;
-    forceActive("sprayer"); S.hover = pig.id; S.cursor = { x: 6, y: 3 }; S.score = 40;
-    S.log = ["☀️ Maya stands in the SUNBEAM: +3 damage!", "🕊️ Pigeons are coming for the seed pile 🌰", "— Round 1 · ☀️ sunbeam on columns 4–5 —"];
-  } else if (n === 2) {
-    S.level = 1; loadLevel(1); S.round = 3; // sunbeam columns 3-4
-    place("catapult", 3, 3); place("sprayer", 2, 2); place("scarecrow", 4, 4); place("beekeeper", 2, 5);
-    const thief = place("thief", 6, 3, 8); thief.carrying = true;
-    place("fat", 6, 4, 21); place("spitter", 8, 2);
-    S.units.filter(u => u.kind === "pigeon")[0].x = 8; S.units.filter(u => u.kind === "pigeon")[0].y = 6;
-    S.units.filter(u => u.kind === "thief")[1].x = 9; S.units.filter(u => u.kind === "thief")[1].y = 5;
-    S.garden = 18; S.score = 260; S.kills = 5;
-    forceActive("catapult"); S.hover = thief.id; S.cursor = { x: 6, y: 3 };
-    S.log = ["💰 Seed Thief grabbed the seeds! Garden −4 HP", "🍅 Tomato splash will catch the Fat Pigeon too", "☀️ Catapult is sun-ripened: Mega Tomato ready!"];
-  } else if (n === 3) {
-    S.level = 2; loadLevel(2); S.round = 4; // sunbeam columns 8-9
-    place("scarecrow", 7, 3, 14); place("sprayer", 5, 2, 12); place("catapult", 4, 5); place("beekeeper", 5, 4, 9);
-    const king = place("king", 8, 3, 19); king.phase2 = true; king.dmg = 8;
-    place("fat", 7, 1, 17); place("spitter", 9, 5); place("pigeon", 9, 1); place("thief", 9, 6, 6);
-    S.garden = 16; S.score = 640; S.kills = 11;
-    forceActive("scarecrow"); S.hover = king.id; S.cursor = { x: 8, y: 3 };
-    S.log = ["👑 KING PIGEON PHASE 2 — he summoned the flock!", "🌾 Scarecrow taunts: pigeons must peck straw", "☀️ The sunbeam is on the King — strike now!"];
-  } else {
-    S.level = 2; loadLevel(2); S.round = 6; // sunbeam columns 1-2
-    place("sprayer", 1, 3, 15); place("scarecrow", 3, 4, 11); place("catapult", 0, 5); place("beekeeper", 2, 2, 13);
-    const king = place("king", 4, 3, 7); king.phase2 = true; king.dmg = 8;
-    place("fat", 6, 1, 9); place("spitter", 8, 5, 4); place("pigeon", 7, 5, 5); place("thief", 9, 6, 3);
-    S.garden = 18; S.score = 1180; S.kills = 16; S.sunHits = 9;
-    forceActive("sprayer"); S.hover = king.id; S.cursor = { x: 4, y: 3 };
-    S.log = ["👑 The King is reeling — one sunbeam shot ends it!", "☀️ Maya is IN THE SUNBEAM: +3 damage", "🎉 Garden 18/26 HP · score 1180 — finish him!"];
+function setupShot(n) {
+  S.banner = ''; S.fx = [];
+  if (n === 1) {           /* sunbeam shot: Maya in the light, forecast pinned */
+    startLevel(0, null); S.sunX = 3; S.round = 3;
+    var maya = place('maya', 4, 3), pecker = place('pecker', 6, 3, 9);
+    place('scarecrow', 3, 2); place('catapult', 3, 5); place('beekeeper', 2, 4);
+    place('spitter', 8, 1); place('thief', 8, 5);
+    S.current = maya; S.queue = [maya].concat(S.units.filter(function (u) { return u.alive && u !== maya; }));
+    S.forecastPin = pecker;
+    S.banner = '☀️ SUNBEAM SHOT!'; S.bannerSub = 'Maya in the light: +3 damage — position against the sun IS the tactics';
+    log('☀️ Maya stands in the sunbeam: her spray will land +3 harder.');
+  } else if (n === 2) {    /* seed heist splash */
+    startLevel(1, null); S.sunX = 5; S.round = 4;
+    var cat = place('catapult', 6, 3), thief = place('thief', 8, 3, 7);
+    thief.carrying = true;
+    place('pecker', 8, 2, 10); place('pecker', 8, 4, 12);
+    place('maya', 4, 2); place('scarecrow', 5, 4); place('beekeeper', 4, 5);
+    var bee = makeUnit('bee', 7, 2); S.units.push(bee);
+    S.current = cat; S.queue = [cat].concat(S.units.filter(function (u) { return u.alive && u !== cat; }));
+    S.forecastPin = thief; S.mode = 'ability';
+    addFx(8, 3, '🍅💦 SPLASH!', 'big'); addFx(8, 2, '-6', 'dmg'); addFx(8, 4, '-6', 'dmg');
+    S.banner = '🌰 SEED HEIST!'; S.bannerSub = 'Mega Tomato from the sunbeam — splash stops the thief AND his escort';
+    log('🌰 The thief has the seeds! Catapult in sunlight: Mega Tomato ready.');
+  } else if (n === 3) {    /* king pigeon boss */
+    startLevel(2, null); S.sunX = 2; S.round = 2;
+    var king = place('king', 8, 3, 41);
+    place('tank', 7, 1, 30); place('spitter', 9, 3);
+    var scare = place('scarecrow', 3, 3);
+    place('maya', 2, 2); place('catapult', 2, 5); place('beekeeper', 3, 5);
+    var bee2 = makeUnit('bee', 4, 4); S.units.push(bee2);
+    S.current = scare; S.queue = [scare].concat(S.units.filter(function (u) { return u.alive && u !== scare; }));
+    S.banner = '👑 THE KING PIGEON'; S.bannerSub = '58 HP boss — at half health he summons the flock. Taunt him, burn him in sunlight';
+    log('👑 King Pigeon struts onto the final rooftop. Scarecrow, taunt him!');
+  } else if (n === 4) {    /* final blow */
+    startLevel(2, null); S.sunX = 6; S.round = 9; S.score = 1450;
+    var maya4 = place('maya', 7, 3, 18), king4 = place('king', 8, 3, 6);
+    king4.phase2 = true;
+    place('scarecrow', 6, 4, 12); place('catapult', 5, 5); place('beekeeper', 6, 2);
+    var bee4 = makeUnit('bee', 8, 2); S.units.push(bee4);
+    S.current = maya4; S.queue = [maya4].concat(S.units.filter(function (u) { return u.alive && u !== maya4; }));
+    S.forecastPin = king4;
+    addFx(8, 3, '-9 LETHAL!', 'big'); addFx(7, 3, '☀️+3', 'heal');
+    S.banner = '💥 FINAL BLOW!'; S.bannerSub = 'Sunbeam spray: 6 + 3 = 9 — the King falls, the garden blooms';
+    log('💥 Maya in the sunbeam lines up the final spray on the King!');
   }
-  S.paused = false;
   render();
 }
-function forceActive(kind) {
-  const u = S.units.find(v => v.kind === kind);
-  S.activeId = u.id; S.hasMoved = false; S.hasActed = false; S.mode = "attack";
-  S.queue = S.units.filter(x => x.alive && x.id !== u.id).map(x => x.id);
-  S.doneIds = new Set();
-}
 
-/* ---------- playtest bots (?test=bot greedy player, ?test=lose idle) ---------- */
-function botTurn(u) {
-  const enemies = S.units.filter(e => e.side === "enemy" && e.alive && !e.escaped);
-  if (!enemies.length) { playerWait(u); return; }
-  if (u.kind === "beekeeper") {
-    const hurt = S.units.filter(p => p.side === "player" && p.alive && p.hp <= p.maxhp - 6 && dist(u, p) <= 3)[0];
-    if (hurt && playerAbility(u, hurt)) return;
-    if (!S.beeUsed && summonBee(u)) return;
+/* ---------------- boot + playtest harness ---------------- */
+window.__errors = [];
+window.addEventListener('error', function (e) { window.__errors.push(String(e.message || e)); });
+function boot() {
+  newGame();
+  if (SHOT >= 1 && SHOT <= 4) { setupShot(SHOT); return; }
+  if (TEST === 'bot' || TEST === 'lose') {
+    var guard = 0;
+    while (!S.over && guard++ < 400) pump();
+    render();
+    var result = { test:TEST, seed:SEED, won:S.won, over:S.over, level:S.level + 1,
+      rounds:S.round, score:S.score, kills:S.kills, sunKills:S.sunKills,
+      gardenHp:S.gardenHp, seedsStolen:S.seedsStolen,
+      gardenersAlive:alive('garden').length, pigeonsAlive:alive('pigeon').length,
+      errors:window.__errors };
+    var el = $('test-result');
+    el.textContent = 'TEST-RESULT ' + JSON.stringify(result);
+    el.classList.remove('hidden');
+    document.title = 'TEST ' + TEST + ' won=' + S.won + ' level=' + result.level;
+    return;
   }
-  if (u.kind === "scarecrow" && enemies.some(e => dist(u, e) <= 3) && rng() < 0.5) { playerAbility(u, null); return; }
-  // move: best reachable tile = in range of an enemy, in sunbeam, not puddle
-  const { cost } = reachable(u);
-  let best = null, bestScore = -1e9;
-  for (const k in cost) {
-    const [x, y] = k.split(",").map(Number);
-    const probe = { x, y };
-    const inRange = enemies.some(e => { const d = dist(probe, e); return d >= u.rmin && d <= u.rmax; });
-    const nearest = Math.min(...enemies.map(e => dist(probe, e)));
-    let score = (inRange ? 100 : 0) - nearest * 4 + (sunCols().includes(x) ? 18 : 0) - (terrAt(x, y) === "W" ? 6 : 0);
-    if (u.kind === "catapult" && enemies.some(e => dist(probe, e) < 2)) score -= 30;
-    if (score > bestScore) { bestScore = score; best = { x, y }; }
-  }
-  if (best && (best.x !== u.x || best.y !== u.y)) playerMove(u, best.x, best.y);
-  const targets = enemies.filter(e => e.alive && canAttack(u, e))
-    .sort((a, b) => (a.carrying ? -100 : a.hp) - (b.carrying ? -100 : b.hp));
-  if (targets.length) {
-    if (u.kind === "catapult" && inSun(u)) { if (playerAbility(u, targets[0])) return; }
-    if (playerAttack(u, targets[0])) return;
-  }
-  playerWait(u);
-}
-function runTest() {
-  uid = 0; newCampaign();
-  let guard = 0, levelsWon = 0;
-  while (guard++ < 4000) {
-    if (S.phase === "levelwon") { levelsWon++; nextLevel(); continue; }
-    if (S.phase === "won" || S.phase === "lost") break;
-    const u = active();
-    if (!u) break;
-    if (u.side === "player") { if (TEST === "lose") playerWait(u); else botTurn(u); }
-    else { /* enemy turns already ran synchronously in nextTurn under TEST */ break; }
-  }
-  const result = { test: TEST, phase: S.phase, level: S.level + 1, levelsWon, round: S.round,
-    score: S.score, kills: S.kills, garden: S.garden, sunHits: S.sunHits, guard };
-  document.title = "TEST " + JSON.stringify(result);
   render();
-  const div = document.createElement("div");
-  div.id = "test-result"; div.textContent = JSON.stringify(result);
-  document.body.appendChild(div);
+  pump();
 }
-
-/* ---------- boot ---------- */
-if (SHOT) shotSetup(parseInt(SHOT, 10) || 1);
-else if (TEST) runTest();
-else { newCampaign(); render(); }
-window.__RGT = { get state() { return S; }, clickTile, botTurn };
