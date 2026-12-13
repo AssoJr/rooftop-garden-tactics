@@ -1,4 +1,4 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -7,7 +7,44 @@
 <link rel="stylesheet" href="src/style.css">
 </head>
 <body>
-<div id="app"></div>
+<div id="app">
+  <header id="topbar">
+    <div id="title">🌻 Rooftop Garden Tactics <span>sunbeams are your artillery</span></div>
+    <div id="stats"></div>
+  </header>
+  <div id="initiative" aria-label="Turn order"></div>
+  <main id="stage">
+    <section id="board-wrap">
+      <div id="sun-label"></div>
+      <div id="board" role="grid" aria-label="Rooftop battlefield, 10 by 7"></div>
+      <div id="banner" class="hidden"></div>
+      <div id="overlay" class="hidden"></div>
+    </section>
+    <aside id="panel">
+      <div id="unit-card"></div>
+      <div id="forecast"></div>
+      <div id="actions">
+        <button id="btn-ability" type="button">Ability (A)</button>
+        <button id="btn-bee" type="button">Summon Bee (B)</button>
+        <button id="btn-wait" type="button">Wait (Space)</button>
+        <button id="btn-pause" type="button">Pause (P)</button>
+        <button id="btn-mute" type="button">Mute (M)</button>
+        <button id="btn-restart" type="button">Restart</button>
+      </div>
+      <div id="help">
+        <b>How to play</b> — Click a <span class="k-blue">blue tile</span> to move,
+        a <span class="k-red">red pigeon</span> to attack. Hover a pigeon for the
+        damage forecast. The golden <b>sunbeam</b> sweeps one tile east every
+        round: gardeners inside it deal <b>+3</b> and heal, pigeons pecking
+        from shadow deal <b>−2</b>, and the Mega Tomato only fires from sunlight.
+        Stop seed thieves before they flee east! Keys: arrows/WSDQ + Enter,
+        A ability, B bee, Space wait, P pause, M mute.
+      </div>
+      <div id="log" aria-live="polite"></div>
+    </aside>
+  </main>
+  <div id="test-result" class="hidden"></div>
+</div>
 <script src="src/game.js"></script>
 </body>
 </html>
